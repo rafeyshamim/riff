@@ -16,10 +16,6 @@ use std::path::PathBuf;
 /// riff talks to the browser through this port. Only reachable from this computer.
 pub const DEBUG_PORT: u16 = 9333;
 
-/// Window class of the hidden player window.
-/// Your Hyprland config has a rule that moves this class to a hidden special workspace.
-pub const PLAYER_CLASS: &str = "riff-player";
-
 /// Window class of the visible window opened by `riff login`.
 pub const LOGIN_CLASS: &str = "riff-login";
 

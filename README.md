@@ -35,8 +35,13 @@ riff (Rust TUI) ──Chrome DevTools Protocol──▶ hidden Brave window ─�
 - Free: no Apple Developer account, no Cider. You need an Apple Music subscription.
 - The browser uses its **own profile** (`~/.local/share/riff/browser`), separate from
   your normal Brave.
-- Hyprland rule (in `~/.config/hypr/hyprland.lua`) moves the window class
-  `riff-player` to the hidden workspace `special:riff`.
+- The browser runs **headless** (`--headless=new`): no window on any desktop.
+  Widevine (DRM) and sound through PipeWire work the same.
+- **Session refresh** (details in `src/token.rs`): Apple's web app is opened
+  briefly at start-up when the web token expires within 7 days or the login
+  cookie was last refreshed more than 3 days ago. A running (detached) player is
+  never restarted for this. If Apple stops accepting the login while riff runs,
+  riff refreshes once by itself; if that fails it asks for `riff login`.
 
 ## Usage
 
@@ -76,7 +81,7 @@ src/
 ├── browser.rs  start / find / stop the hidden browser, Widevine setup
 ├── cdp.rs      tiny DevTools Protocol client (WebSocket + JSON)
 ├── player.rs   light-mode start-up + every Apple Music command (MusicKit JS)
-├── token.rs    saved Apple Music web token
+├── token.rs    saved web token + session refresh schedule (with tests)
 ├── lyrics.rs   LRCLIB lookup + LRC parser (with tests)
 ├── mpris.rs    media keys / bar integration
 ├── app.rs      app state, what each key does
@@ -128,5 +133,5 @@ processes. riff's own TUI uses a few MB.
   start riff again (it fetches a fresh web token).
 - **No sound**: run `riff login`, play a song in the window; if Brave asks to enable
   Widevine, allow it.
-- **Window visible**: check the `riff-player-hidden` rule in `hyprland.lua`.
+- **Not signed in even after the automatic refresh**: run `riff login` again.
 - **Debug**: `riff status`, `riff eval "location.href"`.

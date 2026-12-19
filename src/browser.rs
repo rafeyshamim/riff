@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cdp::Cdp,
-    config::{self, BROWSER_CANDIDATES, DEBUG_PORT, LOGIN_CLASS, MUSIC_URL, PLAYER_CLASS},
+    config::{self, BROWSER_CANDIDATES, DEBUG_PORT, LOGIN_CLASS, MUSIC_URL},
 };
 
 /// Base URL of the browser's DevTools HTTP endpoint.
@@ -139,7 +139,7 @@ fn enable_brave_widevine(local_state: &Path) -> Result<()> {
 
 /// Flags shared by the hidden player and the login window.
 /// Both must use the same profile and password store, or the login is lost.
-fn common_args(url: &str) -> Vec<String> {
+fn common_args() -> Vec<String> {
     vec![
         format!("--user-data-dir={}", config::profile_dir().display()),
         "--no-first-run".into(),
@@ -148,22 +148,20 @@ fn common_args(url: &str) -> Vec<String> {
         "--password-store=basic".into(),
         "--disable-session-crashed-bubble".into(),
         "--hide-crash-restore-bubble".into(),
-        // X11 (XWayland) so that `--class` reliably sets the window class.
-        "--ozone-platform=x11".into(),
-        // App mode: a single window without tabs or toolbar.
-        format!("--app={url}"),
     ]
 }
 
 /// Starts the hidden player on `url` in the background. It keeps running after
 /// riff exits when you detach (`d`), and stops with `q` or `riff stop`.
+///
+/// Headless mode: no window at all, on every desktop. Tested: Widevine (DRM)
+/// and sound (PipeWire) work the same as with a window.
 pub fn launch_hidden(url: &str) -> Result<()> {
     let browser = find_browser()?;
-    let mut args = common_args(url);
+    let mut args = common_args();
     args.extend([
+        "--headless=new".into(),
         format!("--remote-debugging-port={DEBUG_PORT}"),
-        format!("--class={PLAYER_CLASS}"),
-        "--window-size=900,640".into(),
         // Allow music to start without a click inside the page.
         "--autoplay-policy=no-user-gesture-required".into(),
         // A hidden window must not be slowed down or paused by the browser.
@@ -176,6 +174,7 @@ pub fn launch_hidden(url: &str) -> Result<()> {
         "--disable-gpu".into(),
         "--renderer-process-limit=1".into(),
         "--disable-features=Translate,MediaRouter,OptimizationHints".into(),
+        url.to_string(),
     ]);
     Command::new(&browser)
         .args(args)
@@ -194,8 +193,14 @@ pub fn launch_hidden(url: &str) -> Result<()> {
 pub fn run_login() -> Result<()> {
     let browser = find_browser()?;
     // The login uses the full web app, which also refreshes your login cookies.
-    let mut args = common_args(MUSIC_URL);
-    args.push(format!("--class={LOGIN_CLASS}"));
+    let mut args = common_args();
+    args.extend([
+        // X11 (XWayland) so that `--class` reliably sets the window class.
+        "--ozone-platform=x11".into(),
+        format!("--class={LOGIN_CLASS}"),
+        // App mode: a single window without tabs or toolbar.
+        format!("--app={MUSIC_URL}"),
+    ]);
     let status = Command::new(&browser)
         .args(args)
         .stdin(Stdio::null())

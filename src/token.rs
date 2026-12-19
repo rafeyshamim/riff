@@ -1,9 +1,21 @@
-//! The Apple Music web token, saved so light mode can start without the web app.
+//! The Apple Music web token and the "session refresh" schedule.
 //!
 //! MusicKit needs a "developer token" (a signed JWT). Apple's own web app has
-//! one that is valid for about 70 days. riff reads it from the web app once,
-//! saves it to `~/.local/share/riff/token.json`, and fetches a new one when it
-//! is about to expire (or when Apple rejects it).
+//! one that is valid for about 70 days. riff reads it from the web app, saves
+//! it to `~/.local/share/riff/token.json`, and renews it before it expires.
+//!
+//! Opening the web app also lets Apple refresh your login cookie
+//! (`media-user-token`). Light mode never opens it, so riff does a
+//! "session refresh" (open the web app once, then go back to light mode):
+//!
+//! ```text
+//!                         token left        last refresh     player running?
+//! must refresh (now)      < 1 day           any              any
+//! refresh due (at start)  < 7 days    OR    > 3 days ago     only when NOT running
+//! ```
+//!
+//! A refresh restarts the hidden browser, so it never happens while a
+//! detached player is playing music, unless the token is about to expire.
 
 use std::{
     fs,
@@ -15,30 +27,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::config;
 
-/// Tokens closer than this to expiry are renewed (1 day, in seconds).
-const RENEW_BEFORE: u64 = 24 * 60 * 60;
+const DAY: u64 = 24 * 60 * 60;
+/// Below this much validity the token is unusable and must be renewed.
+const MUST_RENEW: u64 = DAY;
+/// Below this much validity the token is renewed at the next cold start.
+const RENEW_SOON: u64 = 7 * DAY;
+/// The login cookie is refreshed at a cold start if older than this.
+const SESSION_MAX_AGE: u64 = 3 * DAY;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebToken {
     pub token: String,
     /// Expiry time, in seconds since 1970 (the JWT `exp` field).
     pub exp: u64,
+    /// When the web app was last opened (session refresh), seconds since 1970.
+    /// Missing in files from older riff versions, which counts as "long ago".
+    #[serde(default)]
+    pub refreshed_at: u64,
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// `true` when the token is still valid for at least a day.
-pub fn is_fresh(token: &WebToken) -> bool {
-    !token.token.is_empty() && token.exp > now() + RENEW_BEFORE
+impl WebToken {
+    /// Valid for at least one more day.
+    pub fn is_usable(&self) -> bool {
+        !self.token.is_empty() && self.exp > now() + MUST_RENEW
+    }
+
+    /// Should be renewed (or the session refreshed) at the next cold start.
+    pub fn refresh_due(&self) -> bool {
+        self.exp <= now() + RENEW_SOON || now().saturating_sub(self.refreshed_at) > SESSION_MAX_AGE
+    }
 }
 
-/// The saved token, if there is one that is still fresh.
+/// The saved token, whatever its age (check with the methods above).
 pub fn load() -> Option<WebToken> {
     let text = fs::read_to_string(config::token_file()).ok()?;
-    let token: WebToken = serde_json::from_str(&text).ok()?;
-    is_fresh(&token).then_some(token)
+    serde_json::from_str(&text).ok()
 }
 
 pub fn save(token: &WebToken) -> Result<()> {
@@ -50,4 +77,22 @@ pub fn save(token: &WebToken) -> Result<()> {
 /// Forgets the saved token (for example after Apple rejected it).
 pub fn clear() {
     let _ = fs::remove_file(config::token_file());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(exp_in: u64, refreshed_ago: u64) -> WebToken {
+        WebToken { token: "x".into(), exp: now() + exp_in, refreshed_at: now() - refreshed_ago }
+    }
+
+    #[test]
+    fn schedule() {
+        assert!(!token(30 * DAY, DAY).refresh_due()); // fresh
+        assert!(token(5 * DAY, DAY).refresh_due()); // expires within 7 days
+        assert!(token(30 * DAY, 4 * DAY).refresh_due()); // login cookie old
+        assert!(token(5 * DAY, 0).is_usable());
+        assert!(!token(DAY / 2, 0).is_usable()); // expires within a day
+    }
 }

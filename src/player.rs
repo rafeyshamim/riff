@@ -19,7 +19,10 @@
 //! - `m.api.music(path, params)` calls the Apple Music web API with your login.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -57,6 +60,8 @@ pub struct PlayerState {
     pub repeat: u8,
     /// Apple Music id of the current song ("" when nothing is loaded).
     pub item_id: String,
+    /// The Apple login cookie exists (you ran `riff login` at some point).
+    pub has_login: bool,
     /// Album art URL with `{w}`/`{h}` size placeholders ("" when unknown).
     /// Use [`PlayerState::artwork_url`] to get a real URL.
     pub artwork: String,
@@ -148,7 +153,9 @@ fn container_info(kind: &str, id: &str) -> Option<(&'static str, String)> {
 }
 
 /// Reads the web token from a page where MusicKit runs (`null` if not there yet).
+/// Only the full web app counts (not the light page, which reuses the old token).
 const READ_TOKEN_JS: &str = r#"(() => {
+    if (location.pathname === '/robots.txt') return null;
     let m;
     try { m = window.MusicKit && MusicKit.getInstance(); } catch (e) {}
     const token = m && m.developerToken;
@@ -212,11 +219,20 @@ pub struct Player {
     http: reqwest::Client,
     /// Current connection. Re-opened automatically when the browser restarts.
     cdp: Mutex<Option<Arc<Cdp>>>,
+    /// Set when Apple stopped accepting the login: the next start refreshes the session.
+    force_refresh: AtomicBool,
+    /// A forced refresh was already tried for this login problem (avoids loops).
+    auth_retried: AtomicBool,
 }
 
 impl Player {
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http, cdp: Mutex::new(None) }
+        Self {
+            http,
+            cdp: Mutex::new(None),
+            force_refresh: AtomicBool::new(false),
+            auth_retried: AtomicBool::new(false),
+        }
     }
 
     /// Returns a live, ready connection, starting the browser first if needed.
@@ -243,10 +259,22 @@ impl Player {
     }
 
     /// Starts (or finds) the browser and gets the light page ready to play.
+    /// Refreshes the session first when needed (rules in `token.rs`).
     async fn start(&self) -> Result<Cdp> {
+        let forced = self.force_refresh.swap(false, Ordering::SeqCst);
+        let running = browser::is_running(&self.http).await;
         let token = match token::load() {
-            Some(token) => token,
-            None => self.fetch_web_token().await?,
+            // Fine as it is. A running (maybe playing) player is never restarted for
+            // a refresh that can wait.
+            Some(saved) if saved.is_usable() && !forced && (running || !saved.refresh_due()) => {
+                saved
+            }
+            // A refresh is due but not required: if it fails (offline?), keep going.
+            Some(saved) if saved.is_usable() && !forced => {
+                self.refresh_session().await.unwrap_or(saved)
+            }
+            // No usable token, or Apple rejected the login: a refresh is required.
+            _ => self.refresh_session().await?,
         };
         browser::ensure_running(&self.http, LIGHT_URL).await?;
         let cdp = self.connect_page().await?;
@@ -265,31 +293,42 @@ impl Player {
         Ok(cdp)
     }
 
-    /// Reads a fresh web token from Apple's full web app and saves it.
-    /// Afterwards the browser is closed, so the web app's memory is freed;
-    /// [`Player::start`] then reopens it in light mode.
-    async fn fetch_web_token(&self) -> Result<WebToken> {
+    /// Session refresh: opens Apple's full web app, which renews the login
+    /// cookie, and reads a fresh web token from it. Afterwards the browser is
+    /// closed, so the web app's memory is freed; [`Player::start`] then reopens
+    /// it in light mode.
+    async fn refresh_session(&self) -> Result<WebToken> {
         browser::ensure_running(&self.http, MUSIC_URL).await?;
         let cdp = self.connect_page().await?;
+        // A running light page must switch to the web app first.
+        cdp.eval(&format!(
+            "if (location.pathname === '/robots.txt') location.href = {}; true",
+            js(MUSIC_URL)
+        ))
+        .await
+        .ok();
+
         let started = Instant::now();
-        let mut opened_web_app = false;
         let token = loop {
             let value = cdp.eval(READ_TOKEN_JS).await.unwrap_or(Value::Null);
             if let Ok(found) = serde_json::from_value::<WebToken>(value)
-                && token::is_fresh(&found)
+                && found.is_usable()
             {
                 break found;
-            }
-            // Not the web app (or an old token): open the web app once.
-            if !opened_web_app && started.elapsed() > Duration::from_secs(3) {
-                cdp.eval(&format!("location.href = {}; true", js(MUSIC_URL))).await.ok();
-                opened_web_app = true;
             }
             if started.elapsed() > Duration::from_secs(45) {
                 bail!("could not get a web token from music.apple.com (check your internet)");
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
+
+        // Give the web app time to sign in and renew the login cookie.
+        let signed_in = "(() => { try { return MusicKit.getInstance().isAuthorized === true; } \
+                         catch (e) { return false; } })()";
+        wait_for(&cdp, signed_in, Duration::from_secs(10), "sign-in").await.ok();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let token = WebToken { refreshed_at: token::now(), ..token };
         token::save(&token)?;
         drop(cdp);
         browser::close(&self.http).await?;
@@ -321,6 +360,13 @@ impl Player {
         if !state.ready {
             // The page was reloaded and lost MusicKit: set it up again next time.
             self.reset().await;
+        } else if state.authorized {
+            self.auth_retried.store(false, Ordering::SeqCst);
+        } else if state.has_login && !self.auth_retried.swap(true, Ordering::SeqCst) {
+            // Logged in before, but Apple no longer accepts it: refresh the session
+            // once. If that does not help, the UI asks for `riff login`.
+            self.force_refresh.store(true, Ordering::SeqCst);
+            self.reset().await;
         }
         Ok(state)
     }
@@ -347,6 +393,7 @@ impl Player {
                         shuffle: m.shuffleMode === 1,
                         repeat: m.repeatMode || 0,
                         itemId: it ? String(it.id) : '',
+                        hasLogin: /(?:^|; )media-user-token=/.test(document.cookie),
                         artwork: (a.artwork && a.artwork.url) || (it && it.artworkURL) || '',
                     };
                 })()"#,
