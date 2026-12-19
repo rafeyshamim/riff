@@ -30,6 +30,7 @@ mod app;
 mod browser;
 mod cache;
 mod cdp;
+mod cli;
 mod client;
 mod config;
 mod daemon;
@@ -66,6 +67,19 @@ USAGE:
     riff stop       stop music that keeps playing after `d` (detach)
     riff status     print what is playing (starts the player if needed)
     riff config     create the settings file (colors, keys, …) and show where it is
+
+CONTROL FROM THE TERMINAL (no TUI needed):
+    riff play <song>        search and play the first song found
+    riff play | pause       resume / pause      (riff toggle: switch)
+    riff next | prev        next / previous song
+    riff now                what is playing
+    riff vol [40|+10|-10]   show or set the volume (percent)
+    riff seek <+10|-10|1:30>  jump forward/back, or to a time
+    riff shuffle [on|off]   switch shuffle      (no word: toggle)
+    riff repeat [off|one|all]  set repeat       (no word: next mode)
+    riff like | unlike      like / unlike the playing song
+    riff search <words>     list songs, albums and playlists
+    riff queue              show the queue (▶ = playing)
     riff --help     show this text
     riff --version  show the version
 
@@ -148,7 +162,10 @@ async fn run(args: Vec<String>) -> Result<()> {
             println!("riff {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(other) => bail!("unknown command `{other}` (see `riff --help`)"),
+        Some(other) => match cli::run(other, &args[1..]).await {
+            Some(result) => result,
+            None => bail!("unknown command `{other}` (see `riff --help`)"),
+        },
     }
 }
 

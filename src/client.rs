@@ -167,7 +167,7 @@ impl Remote {
     }
 
     /// Sends a command that answers nothing.
-    async fn command(&self, request: Request) -> Result<()> {
+    pub async fn command(&self, request: Request) -> Result<()> {
         self.call_with(request, COMMAND_TIMEOUT).await.map(drop)
     }
 
