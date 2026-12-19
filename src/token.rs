@@ -78,9 +78,19 @@ pub fn load() -> Option<WebToken> {
     serde_json::from_str(&text).ok()
 }
 
+/// Saves the token, readable only by you (0600). Written to a temporary file
+/// first and then renamed, so a crash never leaves a half-written file.
 pub fn save(token: &WebToken) -> Result<()> {
-    fs::create_dir_all(config::data_dir())?;
-    fs::write(config::token_file(), serde_json::to_string_pretty(token)?)?;
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    config::private_dir(&config::data_dir())?;
+    let path = config::token_file();
+    let temp = path.with_extension("json.tmp");
+    // A leftover temp file may have other permissions: start fresh.
+    let _ = fs::remove_file(&temp);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    file.write_all(serde_json::to_string_pretty(token)?.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temp, &path)?;
     Ok(())
 }
 

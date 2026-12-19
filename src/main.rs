@@ -1,25 +1,38 @@
 //! riff — Apple Music in your terminal.
 //!
+//! Two processes: the TUI you see, and a background daemon that owns the
+//! hidden browser (so music and media keys go on after the TUI closes).
+//!
+//! ```text
+//! riff (TUI) ──riff.sock──▶ riff daemon ══pipe══▶ browser (MusicKit + Widevine)
+//! ```
+//!
 //! Module map (read them in this order):
 //!
-//! | file         | job                                                    |
-//! |--------------|--------------------------------------------------------|
-//! | `main.rs`    | command line (`riff`, `login`, `stop`, `status`), main loop |
-//! | `config.rs`  | ports, paths, window class                             |
-//! | `settings.rs`| your settings file `~/.config/riff/config.toml`          |
-//! | `browser.rs` | start / find / stop the hidden browser                 |
-//! | `cdp.rs`     | talk to the browser (Chrome DevTools Protocol)         |
-//! | `player.rs`  | light-mode start-up + Apple Music commands (MusicKit JS) |
-//! | `token.rs`   | saved Apple Music web token                            |
-//! | `lyrics.rs`  | synced lyrics from LRCLIB                              |
-//! | `mpris.rs`   | media keys / bar integration                           |
-//! | `app.rs`     | state + keyboard handling                              |
-//! | `ui.rs`      | drawing the screen                                     |
+//! | file          | job                                                     |
+//! |---------------|---------------------------------------------------------|
+//! | `main.rs`     | command line (`riff`, `login`, `stop`, …), TUI main loop |
+//! | `config.rs`   | paths, private folders, lock files                       |
+//! | `settings.rs` | your settings file `~/.config/riff/config.toml`          |
+//! | `daemon.rs`   | background process: socket server, state poller, MPRIS   |
+//! | `ipc.rs`      | the messages between TUI and daemon                      |
+//! | `client.rs`   | TUI side of the socket (starts the daemon when needed)   |
+//! | `browser.rs`  | start / stop the hidden browser (pipe, no network port)  |
+//! | `cdp.rs`      | talk to the browser (Chrome DevTools Protocol)           |
+//! | `player.rs`   | light-mode start-up + Apple Music commands (MusicKit JS) |
+//! | `token.rs`    | saved Apple Music web token                              |
+//! | `lyrics.rs`   | synced lyrics from LRCLIB                                |
+//! | `mpris.rs`    | media keys / bar integration (runs in the daemon)        |
+//! | `app.rs`      | TUI state + keyboard handling                            |
+//! | `ui.rs`       | drawing the screen                                       |
 
 mod app;
 mod browser;
 mod cdp;
+mod client;
 mod config;
+mod daemon;
+mod ipc;
 mod lyrics;
 mod mpris;
 mod player;
@@ -27,7 +40,10 @@ mod settings;
 mod token;
 mod ui;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -37,7 +53,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     app::{App, AppEvent, Quit},
-    player::Player,
+    client::Remote,
 };
 
 const HELP: &str = "\
@@ -55,7 +71,7 @@ USAGE:
 Inside riff press ? for all keys.
 ";
 
-/// How often the player state is read from the browser.
+/// How often the TUI asks the daemon for the player state.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Waiting time after a failed state read: starts here and doubles up to the max.
 const ERROR_RETRY_MIN: Duration = Duration::from_secs(2);
@@ -63,26 +79,49 @@ const ERROR_RETRY_MAX: Duration = Duration::from_secs(10);
 /// How often the screen redraws (smooth progress bar and lyrics).
 const REDRAW_INTERVAL: Duration = Duration::from_millis(250);
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The daemon has its own single-threaded runtime (see daemon.rs).
+    if args.first().map(String::as_str) == Some("daemon") {
+        return daemon::run();
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+}
+
+async fn run(args: Vec<String>) -> Result<()> {
     match args.first().map(String::as_str) {
         None => run_tui().await,
         Some("login") => login().await,
         Some("stop") => {
-            browser::close(&http_client()?).await?;
-            println!("Player stopped.");
+            if Remote::is_running().await {
+                println!("Stopping the player…");
+                Remote::new(false).shutdown().await?;
+                println!("Player stopped.");
+            } else {
+                // Also cleans up a player left by an older riff or a crash.
+                browser::stop_orphans().await?;
+                println!("The player is not running.");
+            }
             Ok(())
         }
         Some("status") => {
-            let state = Player::new(http_client()?).state().await?;
-            println!("{state:#?}");
-            Ok(())
+            let remote = Remote::new(true);
+            let started = Instant::now();
+            loop {
+                if let Some(state) = remote.state().await? {
+                    println!("{state:#?}");
+                    return Ok(());
+                }
+                if started.elapsed() > Duration::from_secs(120) {
+                    bail!("the player did not start in time");
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
         // Developer tool: run JavaScript in the player page, e.g. `riff eval "document.title"`.
         Some("eval") => {
             let code = args[1..].join(" ");
-            let value = Player::new(http_client()?).eval(&code).await?;
+            let value = Remote::new(true).eval(&code).await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
@@ -112,7 +151,7 @@ async fn main() -> Result<()> {
     }
 }
 
-/// HTTP client shared by browser control and lyrics.
+/// HTTP client for lyrics and album art.
 fn http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("riff/", env!("CARGO_PKG_VERSION")))
@@ -122,12 +161,16 @@ fn http_client() -> Result<reqwest::Client> {
 
 /// `riff login`: opens a visible window of riff's private browser profile.
 async fn login() -> Result<()> {
-    let http = http_client()?;
-    if browser::is_running(&http).await {
+    // Held while the window is open: the daemon will not start a player
+    // browser on the same profile meanwhile (for example from an open TUI).
+    let Some(_login_lock) = config::try_lock(&config::login_lock_path())? else {
+        bail!("`riff login` is already open");
+    };
+    if Remote::is_running().await {
         println!("Stopping the background player first…");
-        browser::close(&http).await?;
+        Remote::new(false).shutdown().await?;
     }
-    browser::prepare_profile()?;
+    browser::stop_orphans().await?;
     println!("A browser window opens now.");
     println!("1. Click \"Sign In\" and log in with your Apple ID.");
     println!("2. Play any song for a second to check that sound works.");
@@ -146,25 +189,34 @@ async fn run_tui() -> Result<()> {
     // Read settings first: a mistake in the file is reported before anything starts.
     let settings = settings::load()?;
     let http = http_client()?;
-    let player = Arc::new(Player::new(http.clone()));
+    let remote = Arc::new(Remote::new(true));
     let (events_tx, mut events) = mpsc::unbounded_channel::<AppEvent>();
-    let mpris = mpris::spawn(events_tx.clone());
 
-    // Background task: read the player state twice per second.
-    // The first call also starts the hidden browser if it is not running.
-    // After an error it waits longer each time (2 s, 4 s, 8 s, 10 s max), so a
-    // broken browser is not restarted twice per second.
+    // Background task: ask for the player state twice per second. The first
+    // call starts the daemon (and so the player) if it is not running.
     let poller = {
-        let (player, events_tx) = (player.clone(), events_tx.clone());
+        let (remote, events_tx) = (remote.clone(), events_tx.clone());
         tokio::spawn(async move {
             let mut delay = POLL_INTERVAL;
             loop {
-                let state = player.state().await.map_err(|e| format!("{e:#}"));
+                let state = if remote.is_stopped() {
+                    Err("The player was stopped (riff stop). Press q, then start riff again."
+                        .to_string())
+                } else {
+                    remote.state().await.map_err(|error| format!("{error:#}"))
+                };
                 delay = match state {
                     Ok(_) => POLL_INTERVAL,
                     Err(_) => (delay * 2).clamp(ERROR_RETRY_MIN, ERROR_RETRY_MAX),
                 };
-                if events_tx.send(AppEvent::State(state)).is_err() {
+                let event = match state {
+                    Ok(None) => None, // still starting: keep "Starting the player…"
+                    Ok(Some(state)) => Some(AppEvent::State(Ok(state))),
+                    Err(error) => Some(AppEvent::State(Err(error))),
+                };
+                if let Some(event) = event
+                    && events_tx.send(event).is_err()
+                {
                     break;
                 }
                 tokio::time::sleep(delay).await;
@@ -177,7 +229,7 @@ async fn run_tui() -> Result<()> {
     // Ask the terminal which image protocol it supports (kitty, sixel, …).
     // This must happen before key events are read. Falls back to colored blocks.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    let mut app = App::new(player, http.clone(), events_tx, mpris, picker, settings);
+    let mut app = App::new(remote.clone(), http, events_tx, picker, settings);
     let mut keys = EventStream::new();
     let mut redraw = tokio::time::interval(REDRAW_INTERVAL);
 
@@ -203,23 +255,13 @@ async fn run_tui() -> Result<()> {
     ratatui::restore();
     poller.abort();
 
-    let quit = match result {
-        Ok(quit) => quit,
-        Err(error) => {
-            browser::kill_launched();
-            return Err(error);
-        }
-    };
-    match quit {
+    match result? {
         Quit::Stop => {
             println!("Stopping the player…");
-            let closed = browser::close(&http).await;
-            // Also stops a browser that was still starting (not answering yet).
-            browser::kill_launched();
-            closed?;
+            remote.shutdown().await?;
         }
         Quit::Detach => {
-            println!("riff closed; the music keeps playing.");
+            println!("riff closed; the music keeps playing (media keys work too).");
             println!("Run `riff` to take control again, or `riff stop` to stop it.");
         }
     }

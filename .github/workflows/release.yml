@@ -1,0 +1,54 @@
+# Builds release binaries when a version tag is pushed (git tag v0.2.0 && git push --tags).
+# Each release gets: riff-x86_64-linux.tar.gz, riff-aarch64-linux.tar.gz, SHA256SUMS.
+# install.sh downloads these fixed names from the latest release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # Ubuntu 22.04 = glibc 2.35: the binary also runs on older distributions.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p dist
+          strip target/release/riff
+          tar -czf "dist/riff-${{ matrix.arch }}-linux.tar.gz" -C target/release riff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riff-${{ matrix.arch }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write # to create the GitHub release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum riff-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

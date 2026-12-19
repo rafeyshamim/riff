@@ -3,18 +3,19 @@
 //! With this, your keyboard media keys, `playerctl`, and the Noctalia bar can
 //! see what riff is playing and control it, like any other music app.
 //!
-//! The MPRIS library is single-threaded, so it runs on its own thread:
+//! It runs in the daemon, so media keys keep working after you close the TUI
+//! with `d`. The MPRIS library is single-threaded, so it has its own thread:
 //!
 //! ```text
-//! app ──watch(PlayerState)──▶ mpris thread ──D-Bus──▶ bar / media keys
-//! app ◀──AppEvent::Mpris(cmd)── mpris thread ◀──D-Bus── "play/pause pressed"
+//! daemon ──watch(PlayerState)──▶ mpris thread ──D-Bus──▶ bar / media keys
+//! daemon ◀──MprisCmd────────────  mpris thread ◀──D-Bus── "play/pause pressed"
 //! ```
 
 use anyhow::Result;
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 use tokio::sync::{mpsc, watch};
 
-use crate::{app::AppEvent, player::PlayerState};
+use crate::player::PlayerState;
 
 /// Commands that arrive from outside (media keys, bar buttons, playerctl).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,7 +42,7 @@ const SEEK_JUMP: f64 = 2.0;
 
 /// Starts the MPRIS service. Send new player states into the returned sender.
 /// If D-Bus is not available, riff simply works without MPRIS.
-pub fn spawn(events: mpsc::UnboundedSender<AppEvent>) -> watch::Sender<PlayerState> {
+pub fn spawn(commands: mpsc::UnboundedSender<MprisCmd>) -> watch::Sender<PlayerState> {
     let (state_tx, state_rx) = watch::channel(PlayerState::default());
     let _ = std::thread::Builder::new().name("riff-mpris".into()).spawn(move || {
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
@@ -49,14 +50,16 @@ pub fn spawn(events: mpsc::UnboundedSender<AppEvent>) -> watch::Sender<PlayerSta
         };
         let local = tokio::task::LocalSet::new();
         // Errors are ignored on purpose: MPRIS is a nice extra, not required.
-        let _ = local.block_on(&runtime, serve(events, state_rx));
+        if let Err(error) = local.block_on(&runtime, serve(commands, state_rx)) {
+            eprintln!("riff: media keys (MPRIS) are not available: {error:#}");
+        }
     });
     state_tx
 }
 
 /// Registers `org.mpris.MediaPlayer2.riff` and keeps it in sync with the app.
 async fn serve(
-    events: mpsc::UnboundedSender<AppEvent>,
+    commands: mpsc::UnboundedSender<MprisCmd>,
     mut states: watch::Receiver<PlayerState>,
 ) -> Result<()> {
     let player = Player::builder("riff")
@@ -71,11 +74,8 @@ async fn serve(
         .await?;
 
     // Each D-Bus command is forwarded to the app as an event.
-    let send = {
-        let events = events.clone();
-        move |cmd: MprisCmd| {
-            let _ = events.send(AppEvent::Mpris(cmd));
-        }
+    let send = move |cmd: MprisCmd| {
+        let _ = commands.send(cmd);
     };
     let forward = |cmd: MprisCmd| {
         let send = send.clone();

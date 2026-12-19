@@ -24,19 +24,25 @@ use ratatui::{
     widgets::ListState,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 use crate::{
+    client::Remote,
     config,
     lyrics::{self, Lyrics},
-    mpris::MprisCmd,
-    player::{Player, PlayerState, Track},
+    player::{PlayerState, Track},
     settings::{Action, Settings},
 };
 
 /// How much one key press changes volume (5 %) and position (10 s).
 const VOLUME_STEP: f64 = 0.05;
 const SEEK_STEP: f64 = 10.0;
+
+/// Album art limits: download size and picture size. Apple's art is about
+/// 100 kB; the limits only stop a broken answer from filling the memory.
+const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ARTWORK_PIXELS: u32 = 4096;
+const MAX_ARTWORK_MEMORY: u64 = 128 * 1024 * 1024;
 
 /// How many earlier searches are kept (↑/↓ in the search box).
 const SEARCH_HISTORY_MAX: usize = 50;
@@ -70,8 +76,6 @@ pub enum AppEvent {
     Artwork { url: String, image: Option<DynamicImage> },
     /// A short message for the footer, for example an error.
     Status(String),
-    /// A command from media keys or the bar.
-    Mpris(MprisCmd),
     /// Whether the song `catalog_id` is liked (`None` = could not check).
     Liked { catalog_id: String, liked: Option<bool> },
     /// Reload the middle list if it still shows this source.
@@ -155,10 +159,9 @@ pub enum Quit {
 
 /// Everything the screen shows.
 pub struct App {
-    player: Arc<Player>,
+    player: Arc<Remote>,
     http: reqwest::Client,
     events: mpsc::UnboundedSender<AppEvent>,
-    mpris: watch::Sender<PlayerState>,
 
     pub state: PlayerState,
     /// When `state` arrived, to move the progress bar smoothly between updates.
@@ -222,10 +225,9 @@ pub struct App {
 
 impl App {
     pub fn new(
-        player: Arc<Player>,
+        player: Arc<Remote>,
         http: reqwest::Client,
         events: mpsc::UnboundedSender<AppEvent>,
-        mpris: watch::Sender<PlayerState>,
         picker: Picker,
         settings: Settings,
     ) -> Self {
@@ -235,7 +237,6 @@ impl App {
             player,
             http,
             events,
-            mpris,
             state: PlayerState::default(),
             state_at: Instant::now(),
             connection_error: None,
@@ -315,7 +316,7 @@ impl App {
     /// Runs a player command in the background; errors go to the footer.
     fn command<F, Fut>(&self, run: F)
     where
-        F: FnOnce(Arc<Player>) -> Fut + Send + 'static,
+        F: FnOnce(Arc<Remote>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send,
     {
         let player = self.player.clone();
@@ -405,16 +406,13 @@ impl App {
         let (http, events) = (self.http.clone(), self.events.clone());
         tokio::spawn(async move {
             let bytes = match http.get(&url).send().await.and_then(|r| r.error_for_status()) {
-                Ok(response) => response.bytes().await.ok(),
+                Ok(response) => lyrics::read_limited(response, MAX_ARTWORK_BYTES).await.ok(),
                 Err(_) => None,
             };
             // Decoding a JPEG takes a few milliseconds: keep it off the async threads.
             let image = match bytes {
                 Some(bytes) => {
-                    tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok())
-                        .await
-                        .ok()
-                        .flatten()
+                    tokio::task::spawn_blocking(move || decode_artwork(&bytes)).await.ok().flatten()
                 }
                 None => None,
             };
@@ -466,27 +464,6 @@ impl App {
                     self.liked = liked;
                 }
             }
-            AppEvent::Mpris(cmd) => match cmd {
-                MprisCmd::PlayPause => self.command(|p| async move { p.toggle_play().await }),
-                MprisCmd::Play => self.command(|p| async move { p.play().await }),
-                MprisCmd::Pause => self.command(|p| async move { p.pause().await }),
-                MprisCmd::Next => self.command(|p| async move { p.next().await }),
-                MprisCmd::Previous => self.command(|p| async move { p.previous().await }),
-                MprisCmd::Seek(by) => self.command(move |p| async move { p.seek_by(by).await }),
-                MprisCmd::SetPosition(at) => {
-                    self.command(move |p| async move { p.seek_to(at).await })
-                }
-                MprisCmd::SetVolume(volume) => {
-                    self.state.volume = volume;
-                    self.command(move |p| async move { p.set_volume(volume).await })
-                }
-                MprisCmd::SetShuffle(on) => {
-                    self.command(move |p| async move { p.set_shuffle(on).await })
-                }
-                MprisCmd::SetRepeat(mode) => {
-                    self.command(move |p| async move { p.set_repeat(mode).await })
-                }
-            },
         }
     }
 
@@ -526,7 +503,6 @@ impl App {
                 refresh: true,
             });
         }
-        self.mpris.send_replace(self.state.clone());
     }
 
     fn on_list(&mut self, request: ListRequest, result: Result<Vec<Track>, String>) {
@@ -978,6 +954,18 @@ impl App {
     }
 }
 
+/// Decodes album art with size limits (a huge picture is refused, not loaded).
+fn decode_artwork(bytes: &[u8]) -> Option<DynamicImage> {
+    let mut reader =
+        image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ARTWORK_PIXELS);
+    limits.max_image_height = Some(MAX_ARTWORK_PIXELS);
+    limits.max_alloc = Some(MAX_ARTWORK_MEMORY);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// Earlier searches from `config::search_history_file` (empty if none yet).
 fn load_search_history() -> Vec<String> {
     let text = std::fs::read_to_string(config::search_history_file()).unwrap_or_default();
@@ -1000,10 +988,10 @@ pub mod tests {
     /// An app with default settings, no saved searches and no files written.
     pub fn test_app(settings: Settings) -> App {
         let (events, _) = mpsc::unbounded_channel();
-        let (mpris, _) = watch::channel(PlayerState::default());
-        let player = Arc::new(Player::new(reqwest::Client::new()));
+        // `false`: a test never starts the daemon.
+        let player = Arc::new(Remote::new(false));
         let mut app =
-            App::new(player, reqwest::Client::new(), events, mpris, Picker::halfblocks(), settings);
+            App::new(player, reqwest::Client::new(), events, Picker::halfblocks(), settings);
         app.search_history.clear();
         app.history_file = None;
         app
@@ -1021,6 +1009,20 @@ pub mod tests {
             editable,
             ..Track::default()
         }
+    }
+
+    #[test]
+    fn artwork_decoding_refuses_huge_or_broken_pictures() {
+        let encode = |size: u32| {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgb8(size, size)
+                .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .unwrap();
+            bytes
+        };
+        assert!(decode_artwork(&encode(64)).is_some());
+        assert!(decode_artwork(&encode(MAX_ARTWORK_PIXELS + 1)).is_none());
+        assert!(decode_artwork(b"not a picture").is_none());
     }
 
     #[test]

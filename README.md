@@ -14,11 +14,37 @@ Apple Music in your terminal: play, pause, search, playlists, queue, big album a
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+## Install
+
+Needs Linux (x86_64 or aarch64), an Apple Music subscription, and Brave,
+Chrome or Chromium (Apple's DRM only plays inside such a browser).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rafeyshamim/riff/main/install.sh | sh
+riff login    # once: sign in, then close the window
+riff
+```
+
+The script downloads the latest release for your CPU, checks its SHA-256 and
+installs it to `~/.local/bin` (`RIFF_INSTALL_DIR` changes that). Nothing runs
+as root. To uninstall: `riff stop`, then delete `~/.local/bin/riff`,
+`~/.local/share/riff`, `~/.config/riff` and `~/.local/state/riff`.
+
+From source: `cargo install --locked --path .` (see [Build](#build)).
+
+> riff is an unofficial client. It plays music through Apple's own web player
+> (MusicKit JS) with your own subscription; it does not download or copy songs.
+> Use it within Apple's terms of service.
+
 ## How it works
 
 Apple Music songs are DRM protected, so no terminal program can decode them directly.
-riff keeps a **hidden browser window** on music.apple.com (Apple's own MusicKit
+riff keeps a **hidden browser** on music.apple.com (Apple's own MusicKit
 player plays the sound there) and remote-controls it.
+
+Two processes: the TUI, and a small background **daemon** (`riff daemon`,
+started automatically) that owns the browser. That is why music and media keys
+keep working after you close the TUI with `d`.
 
 **Light mode:** instead of Apple's heavy web app, the window shows a tiny page
 (`music.apple.com/robots.txt`) with only the MusicKit player loaded into it. The web
@@ -26,10 +52,9 @@ app opens just once (and about every 70 days) to read Apple's web token, which i
 saved in `~/.local/share/riff/token.json`.
 
 ```
-riff (Rust TUI) ──Chrome DevTools Protocol──▶ hidden Brave window ──▶ Apple Music
-      │                                (music.apple.com/robots.txt + MusicKit JS)
-      ├──▶ LRCLIB (free synced lyrics)
-      └──▶ MPRIS (media keys, Noctalia bar, playerctl)
+riff (TUI) ──Unix socket──▶ riff daemon ══pipe (DevTools Protocol)══▶ headless Brave ──▶ Apple Music
+   │          (0600, you only)      │                      (music.apple.com/robots.txt + MusicKit JS)
+   └──▶ LRCLIB (lyrics)             └──▶ MPRIS (media keys, Noctalia bar, playerctl)
 ```
 
 - Free: no Apple Developer account, no Cider. You need an Apple Music subscription.
@@ -37,6 +62,13 @@ riff (Rust TUI) ──Chrome DevTools Protocol──▶ hidden Brave window ─�
   your normal Brave.
 - The browser runs **headless** (`--headless=new`): no window on any desktop.
   Widevine (DRM) and sound through PipeWire work the same.
+- **No network port**: the browser is controlled through a pipe
+  (`--remote-debugging-pipe`), and the TUI talks to the daemon through
+  `$XDG_RUNTIME_DIR/riff/riff.sock` (folder 0700, socket 0600, and the daemon
+  checks that every client is the same user). riff's data folders are 0700 and
+  the token file 0600.
+- The browser dies with the daemon, even if the daemon crashes
+  (`PR_SET_PDEATHSIG`), and a leftover one is cleaned up on the next start.
 - **Session refresh** (details in `src/token.rs`): Apple's web app is opened
   briefly at start-up when the web token expires within 7 days or the login
   cookie was last refreshed more than 3 days ago. A running (detached) player is
@@ -96,15 +128,18 @@ Each file starts with a comment that explains it. Read them in this order:
 
 ```
 src/
-├── main.rs     command line + main loop (keys, events, redraw)
-├── config.rs   port 9333, paths, window class, browser list
+├── main.rs     command line + TUI main loop (keys, events, redraw)
+├── config.rs   paths, private folders (0700), lock files, browser list
 ├── settings.rs your config.toml: colors, keys, limits (with tests)  ← easy settings
-├── browser.rs  start / find / stop the hidden browser, Widevine setup
-├── cdp.rs      tiny DevTools Protocol client (WebSocket + JSON)
+├── daemon.rs   background process: socket server, state poller, MPRIS
+├── ipc.rs      messages between TUI and daemon, one JSON per line (with tests)
+├── client.rs   TUI side of the socket; starts the daemon when needed
+├── browser.rs  start / stop the hidden browser (pipe, process group), Widevine setup
+├── cdp.rs      tiny DevTools Protocol client over the pipe (with tests)
 ├── player.rs   light-mode start-up + every Apple Music command (MusicKit JS)
 ├── token.rs    saved web token + session refresh schedule (with tests)
 ├── lyrics.rs   LRCLIB lookup + LRC parser (with tests)
-├── mpris.rs    media keys / bar integration
+├── mpris.rs    media keys / bar integration (runs in the daemon)
 ├── app.rs      app state, what each key does (with tests)
 └── ui.rs       drawing; colors come from settings (with render tests)
 ```
@@ -125,13 +160,17 @@ src/
 ```sh
 cargo build --release
 install -m755 target/release/riff ~/.local/bin/riff
-cargo test    # lyrics parser tests
+cargo test    # unit + UI tests (no browser needed)
 cargo fmt     # format (settings in rustfmt.toml)
 ```
 
 Dependencies (all Rust crates, pulled by cargo): ratatui + crossterm (TUI), ratatui-image + image
 (album art: kitty / sixel / iTerm2 graphics, colored blocks elsewhere), tokio (async),
-tokio-tungstenite (WebSocket), reqwest (HTTP), serde/serde_json, mpris-server (D-Bus), dirs, anyhow.
+reqwest (HTTP), serde/serde_json, toml, mpris-server (D-Bus), libc, dirs, anyhow.
+
+Releases: pushing a tag `v*` runs `.github/workflows/release.yml`, which builds
+x86_64 and aarch64 binaries and publishes them with a `SHA256SUMS` file
+(used by `install.sh`). `.github/workflows/ci.yml` checks format, lints and tests.
 At runtime: Brave, Chrome or Chromium.
 
 ## Memory use
@@ -154,5 +193,7 @@ processes. riff's own TUI uses a few MB.
 - **No sound**: run `riff login`, play a song in the window; if Brave asks to enable
   Widevine, allow it.
 - **Not signed in even after the automatic refresh**: run `riff login` again.
-- **"browser profile is in use"**: the `riff login` window is still open; close it.
-- **Debug**: `riff status`, `riff eval "location.href"`.
+- **"`riff login` is open"**: close the login window first.
+- **"the running player is riff X, this is riff Y"** (after an update): `riff stop`, then `riff`.
+- **Debug**: `riff status`, `riff eval "location.href"`, and the daemon log
+  `~/.local/state/riff/daemon.log` (new for each start; contains no tokens).

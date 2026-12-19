@@ -12,13 +12,25 @@
 //! see `settings.rs`.
 //! ```
 //!
-//! Change the constants below if you want a different port or window class.
+//! While the player runs, its private socket and lock files live in
+//! `$XDG_RUNTIME_DIR/riff/` (only you can open that folder):
+//!
+//! ```text
+//! /run/user/1000/riff/
+//! ├── riff.sock     # the daemon listens here (TUI, `riff status`, `riff stop`)
+//! ├── daemon.lock   # held by the running daemon (only one at a time)
+//! └── login.lock    # held while `riff login` is open
+//! ```
+//!
+//! The daemon's log is `~/.local/state/riff/daemon.log`.
 
-use std::path::PathBuf;
+use std::{
+    fs::{self, DirBuilder},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
-/// Local port the hidden browser opens for the Chrome DevTools Protocol (CDP).
-/// riff talks to the browser through this port. Only reachable from this computer.
-pub const DEBUG_PORT: u16 = 9333;
+use anyhow::{Context, Result, bail};
 
 /// Window class of the visible window opened by `riff login`.
 pub const LOGIN_CLASS: &str = "riff-login";
@@ -59,4 +71,79 @@ pub fn token_file() -> PathBuf {
 /// Your last searches: `~/.local/share/riff/search_history`.
 pub fn search_history_file() -> PathBuf {
     data_dir().join("search_history")
+}
+
+/// Folder for the socket and lock files (see the top of this file).
+/// `$XDG_RUNTIME_DIR/riff`, or `~/.local/share/riff/run` without it.
+pub fn runtime_dir() -> PathBuf {
+    dirs::runtime_dir().map(|dir| dir.join("riff")).unwrap_or_else(|| data_dir().join("run"))
+}
+
+/// The daemon's socket.
+pub fn socket_path() -> PathBuf {
+    runtime_dir().join("riff.sock")
+}
+
+/// Lock file held by the running daemon.
+pub fn daemon_lock_path() -> PathBuf {
+    runtime_dir().join("daemon.lock")
+}
+
+/// Lock file held while `riff login` is open.
+pub fn login_lock_path() -> PathBuf {
+    runtime_dir().join("login.lock")
+}
+
+/// The daemon's log: `~/.local/state/riff/daemon.log`.
+pub fn log_file() -> PathBuf {
+    dirs::state_dir().unwrap_or_else(|| data_dir().join("state")).join("riff").join("daemon.log")
+}
+
+/// Creates `dir` (and missing parents) so that only you can open it (0700),
+/// and checks that it really is yours. Refuses a symlink or a folder owned by
+/// another user, which could let them read or replace riff's files.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("could not create {}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir)?;
+    // SAFETY: plain syscall without arguments.
+    let me = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != me {
+        bail!("{} is not a folder owned by you; refusing to use it", dir.display());
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Takes an exclusive lock on `path` (created 0600) without waiting.
+/// `Ok(Some(file))`: locked until `file` is dropped (or the process ends).
+/// `Ok(None)`: another process holds it.
+pub fn try_lock(path: &Path) -> Result<Option<fs::File>> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    // SAFETY: plain syscall on a descriptor owned by `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(error).with_context(|| format!("could not lock {}", path.display()))
+    }
 }

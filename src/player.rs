@@ -27,19 +27,19 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::{
-    browser,
-    cdp::Cdp,
+    browser::Browser,
+    cdp::Page,
     config::{LIGHT_URL, MUSIC_URL, MUSICKIT_JS},
     token::{self, WebToken},
 };
 
 /// Snapshot of the player, refreshed about twice per second.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlayerState {
     /// MusicKit has loaded in the page.
@@ -92,7 +92,7 @@ const CATALOG_OF: &str = r#"
 "#;
 
 /// One row in a list: a song, album or playlist.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Track {
     pub id: String,
@@ -232,7 +232,7 @@ fn light_setup_js(token: &WebToken) -> String {
 }
 
 /// Polls `condition` (JavaScript returning true/false) until it is true.
-async fn wait_for(cdp: &Cdp, condition: &str, timeout: Duration, what: &str) -> Result<()> {
+async fn wait_for(cdp: &Page, condition: &str, timeout: Duration, what: &str) -> Result<()> {
     let started = Instant::now();
     loop {
         // Errors are normal while a page is navigating; just try again.
@@ -248,11 +248,14 @@ async fn wait_for(cdp: &Cdp, condition: &str, timeout: Duration, what: &str) -> 
 
 // ─── The player ──────────────────────────────────────────────────────────────
 
-/// Remote control for the hidden browser. Cheap to share (`Arc<Player>`).
+/// Remote control for the hidden browser. Lives in the daemon; cheap to
+/// share (`Arc<Player>`). The browser starts on the first command.
 pub struct Player {
-    http: reqwest::Client,
-    /// Current connection. Re-opened automatically when the browser restarts.
-    cdp: Mutex<Option<Arc<Cdp>>>,
+    /// The music page. Re-opened automatically when it or the browser goes away.
+    /// Lock order (no deadlocks): `page` first, then `browser`.
+    page: Mutex<Option<Arc<Page>>>,
+    /// The browser process (owned: dropping it stops the browser).
+    browser: Mutex<Option<Browser>>,
     /// Set when Apple stopped accepting the login: the next start refreshes the session.
     force_refresh: AtomicBool,
     /// A forced refresh was already tried for this login problem (avoids loops).
@@ -260,43 +263,67 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(http: reqwest::Client) -> Self {
+    pub fn new() -> Self {
         Self {
-            http,
-            cdp: Mutex::new(None),
+            page: Mutex::new(None),
+            browser: Mutex::new(None),
             force_refresh: AtomicBool::new(false),
             auth_retried: AtomicBool::new(false),
         }
     }
 
-    /// Returns a live, ready connection, starting the browser first if needed.
-    async fn connection(&self) -> Result<Arc<Cdp>> {
-        let mut current = self.cdp.lock().await;
-        if let Some(cdp) = current.as_ref().filter(|cdp| !cdp.is_closed()) {
-            return Ok(cdp.clone());
+    /// Returns a live, ready page, starting the browser first if needed.
+    async fn connection(&self) -> Result<Arc<Page>> {
+        let mut current = self.page.lock().await;
+        if let Some(page) = current.as_ref().filter(|page| !page.is_closed()) {
+            return Ok(page.clone());
         }
         *current = None;
-        let cdp = Arc::new(self.start().await?);
-        *current = Some(cdp.clone());
-        Ok(cdp)
+        let page = Arc::new(self.start().await?);
+        *current = Some(page.clone());
+        Ok(page)
     }
 
-    /// Forgets the connection; the next call runs [`Player::start`] again.
+    /// Forgets the page; the next call runs [`Player::start`] again.
     async fn reset(&self) {
-        *self.cdp.lock().await = None;
+        *self.page.lock().await = None;
     }
 
-    /// Opens a connection to the music page of the running browser.
-    async fn connect_page(&self) -> Result<Cdp> {
-        let ws_url = browser::page_ws_url(&self.http).await?;
-        Cdp::connect(&ws_url).await
+    /// `true` while the browser process runs.
+    async fn browser_alive(&self) -> bool {
+        self.browser.lock().await.as_mut().is_some_and(Browser::is_alive)
+    }
+
+    /// The music page of the running browser; starts the browser on `url`
+    /// first if it is not running.
+    async fn open(&self, url: &str) -> Result<Page> {
+        let mut browser = self.browser.lock().await;
+        if !browser.as_mut().is_some_and(Browser::is_alive) {
+            // A dead browser is dropped first (that also cleans up its processes).
+            *browser = None;
+            *browser = Some(Browser::launch(url).await?);
+        }
+        match browser.as_ref() {
+            Some(running) => running.music_page().await,
+            None => bail!("the player browser is not running"),
+        }
+    }
+
+    /// Stops the browser (and the music). The next command starts it again.
+    pub async fn shutdown(&self) {
+        let mut page = self.page.lock().await;
+        *page = None;
+        let running = self.browser.lock().await.take();
+        if let Some(running) = running {
+            running.close().await;
+        }
     }
 
     /// Starts (or finds) the browser and gets the light page ready to play.
     /// Refreshes the session first when needed (rules in `token.rs`).
-    async fn start(&self) -> Result<Cdp> {
+    async fn start(&self) -> Result<Page> {
         let forced = self.force_refresh.swap(false, Ordering::SeqCst);
-        let running = browser::is_running(&self.http).await;
+        let running = self.browser_alive().await;
         let token = match token::load() {
             // Fine as it is. A running (maybe playing) player is never restarted for
             // a refresh that can wait.
@@ -310,8 +337,7 @@ impl Player {
             // No usable token, or Apple rejected the login: a refresh is required.
             _ => self.refresh_session().await?,
         };
-        browser::ensure_running(&self.http, LIGHT_URL).await?;
-        let cdp = self.connect_page().await?;
+        let cdp = self.open(LIGHT_URL).await?;
 
         let on_light_page =
             format!("location.href === {} && document.readyState === 'complete'", js(LIGHT_URL));
@@ -332,8 +358,7 @@ impl Player {
     /// closed, so the web app's memory is freed; [`Player::start`] then reopens
     /// it in light mode.
     async fn refresh_session(&self) -> Result<WebToken> {
-        browser::ensure_running(&self.http, MUSIC_URL).await?;
-        let cdp = self.connect_page().await?;
+        let cdp = self.open(MUSIC_URL).await?;
         // A running light page must switch to the web app first.
         cdp.eval(&format!(
             "if (location.pathname === '/robots.txt') location.href = {}; true",
@@ -368,7 +393,11 @@ impl Player {
         let token = WebToken { refreshed_at: token::now(), ..token };
         token::save(&token)?;
         drop(cdp);
-        browser::close(&self.http).await?;
+        // Restart in light mode afterwards: frees the web app's memory.
+        let running = self.browser.lock().await.take();
+        if let Some(running) = running {
+            running.close().await;
+        }
         Ok(token)
     }
 

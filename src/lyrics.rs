@@ -17,6 +17,25 @@ use serde::Deserialize;
 
 const API: &str = "https://lrclib.net/api";
 
+/// Largest LRCLIB answer riff reads. Real ones are a few kB.
+const MAX_ANSWER: usize = 2 * 1024 * 1024;
+
+/// Reads a response body, but at most `max` bytes: a broken or hostile server
+/// cannot fill the memory. Used for lyrics and album art.
+pub async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|length| length > max as u64) {
+        anyhow::bail!("answer too large");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            anyhow::bail!("answer too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// One lyric line. `time` is in seconds (0 for unsynced lyrics).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
@@ -86,7 +105,7 @@ pub async fn fetch(
     )?;
     let response = http.get(exact).timeout(Duration::from_secs(10)).send().await?;
     if response.status().is_success() {
-        records.push(response.json::<Record>().await?);
+        records.push(serde_json::from_slice::<Record>(&read_limited(response, MAX_ANSWER).await?)?);
     } else if response.status() != StatusCode::NOT_FOUND {
         response.error_for_status()?;
     }
@@ -104,14 +123,10 @@ pub async fn fetch(
             &format!("{API}/search"),
             &[("track_name", clean_title(title).as_str()), ("artist_name", search_artist)],
         )?;
-        let found: Vec<Record> = http
-            .get(search)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let response =
+            http.get(search).timeout(Duration::from_secs(10)).send().await?.error_for_status()?;
+        let found: Vec<Record> =
+            serde_json::from_slice(&read_limited(response, MAX_ANSWER).await?)?;
         records.extend(found);
     }
 

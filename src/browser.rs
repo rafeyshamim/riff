@@ -1,23 +1,24 @@
-//! Starting, finding and stopping the hidden browser that actually plays music.
+//! Starting and stopping the hidden browser that actually plays music.
 //!
 //! Why a browser? Apple Music songs are DRM protected. Only Apple's MusicKit
-//! player inside a browser with Widevine can decode them. riff keeps one small
-//! browser window open on music.apple.com and remote-controls it.
+//! player inside a browser with Widevine can decode them. riff runs one
+//! headless (windowless) browser on music.apple.com and remote-controls it.
 //!
 //! ```text
-//! riff ──HTTP──▶ http://127.0.0.1:9333/json/…    (list pages, find the music tab)
-//! riff ──WS────▶ ws://127.0.0.1:9333/devtools/…  (run MusicKit commands, see cdp.rs)
+//! riff daemon ══ pipe (fd 3 / fd 4) ══▶ browser      no network port at all
+//!      │
+//!      └─ owns the browser process: same process group, killed with the daemon
 //! ```
+//!
+//! Only the daemon (`daemon.rs`) starts the player browser. `riff login`
+//! opens a normal window of the same private profile.
 
 use std::{
-    fs,
-    os::unix::process::CommandExt,
+    fs, io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,14 +26,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    cdp::Cdp,
-    config::{self, BROWSER_CANDIDATES, DEBUG_PORT, LOGIN_CLASS, MUSIC_URL},
+    cdp::{Cdp, Page},
+    config::{self, BROWSER_CANDIDATES, LOGIN_CLASS, MUSIC_URL},
 };
-
-/// Base URL of the browser's DevTools HTTP endpoint.
-fn devtools_url(path: &str) -> String {
-    format!("http://127.0.0.1:{DEBUG_PORT}{path}")
-}
 
 // ─── Finding the browser ─────────────────────────────────────────────────────
 
@@ -62,8 +58,15 @@ pub fn find_browser() -> Result<PathBuf> {
 /// your normal Brave/Chrome/Chromium profile once, and turn on Brave's opt-in.
 pub fn prepare_profile() -> Result<()> {
     let profile = config::profile_dir();
-    fs::create_dir_all(&profile)
-        .with_context(|| format!("could not create {}", profile.display()))?;
+    // Only you may read riff's data: the profile holds your Apple Music login.
+    // (Older riff versions created these folders readable by everyone.)
+    config::private_dir(&config::data_dir())?;
+    config::private_dir(&profile)?;
+    let token = config::token_file();
+    if token.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600))?;
+    }
 
     let widevine = profile.join("WidevineCdm");
     if !widevine.exists() {
@@ -155,100 +158,312 @@ fn common_args() -> Vec<String> {
     ]
 }
 
-/// The browser this riff process started: its process id and whether it exited.
-/// Used to stop a browser that is still starting (it does not answer CDP yet).
-struct Launched {
-    pid: u32,
-    exited: Arc<AtomicBool>,
+/// Flags of the hidden player (besides [`common_args`]).
+///
+/// Headless mode: no window at all, on every desktop. Tested: Widevine (DRM)
+/// and sound (PipeWire) work the same as with a window.
+const PLAYER_ARGS: &[&str] = &[
+    "--headless=new",
+    // Commands come through a pipe (fd 3 / fd 4), not a network port.
+    "--remote-debugging-pipe",
+    // Allow music to start without a click inside the page.
+    "--autoplay-policy=no-user-gesture-required",
+    // A hidden window must not be slowed down or paused by the browser.
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    // Memory savers: nothing that a music player does not need.
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-gpu",
+    "--renderer-process-limit=1",
+    // HardwareMediaKeyHandling: no second "brave" media player next to riff's
+    // own (riff already offers MPRIS, see mpris.rs).
+    "--disable-features=Translate,MediaRouter,OptimizationHints,HardwareMediaKeyHandling",
+];
+
+/// One end of a pipe, moved to a file descriptor number of at least 10 so it
+/// cannot clash with fd 3 / fd 4 in the child. Closed on exec (`CLOEXEC`).
+fn high_fd(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `fd` is a valid descriptor we own; `F_DUPFD_CLOEXEC` returns a new
+    // one (or -1). The original is closed right after, so nothing leaks.
+    let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
+    let error = io::Error::last_os_error();
+    // SAFETY: we own `fd` and never use it again.
+    unsafe { libc::close(fd) };
+    if moved < 0 {
+        return Err(error);
+    }
+    // SAFETY: `moved` is a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
-static LAUNCHED: Mutex<Option<Launched>> = Mutex::new(None);
-
-/// `true` while the browser started by this riff process is still alive.
-fn launched_alive() -> bool {
-    LAUNCHED.lock().unwrap().as_ref().is_some_and(|l| !l.exited.load(Ordering::SeqCst))
+/// A pipe: (read end, write end), both `CLOEXEC` and numbered 10 or higher.
+fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` has room for the two descriptors `pipe2` writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = high_fd(fds[0]);
+    let write = high_fd(fds[1]);
+    Ok((read?, write?))
 }
 
-/// Stops the browser this riff process started, if it is still running.
-/// Safe to call any time; does nothing for a browser started by another riff.
-pub fn kill_launched() {
-    if let Some(launched) = LAUNCHED.lock().unwrap().as_ref()
-        && !launched.exited.load(Ordering::SeqCst)
+/// Sends `signal` to the whole process group `pgid` (the browser and helpers).
+fn kill_group(pgid: u32, signal: libc::c_int) {
+    if let Ok(pgid) = i32::try_from(pgid)
+        && pgid > 1
     {
-        // SAFETY: plain syscall. The negative pid targets the browser's own process
-        // group (it was started with `process_group(0)`), so all its helper
-        // processes stop too. The reaper thread has not seen it exit, so the pid
-        // still belongs to our browser and cannot have been reused.
+        // SAFETY: plain syscall; a negative pid means "this process group".
+        unsafe { libc::kill(-pgid, signal) };
+    }
+}
+
+/// The running player browser. Dropping it stops the browser.
+pub struct Browser {
+    child: tokio::process::Child,
+    pub cdp: Arc<Cdp>,
+}
+
+impl Browser {
+    /// Starts the hidden player on `url` and waits until it answers.
+    ///
+    /// Must be called on the daemon's main thread: the browser gets
+    /// `PR_SET_PDEATHSIG`, so it is killed if the daemon dies, even by a crash.
+    pub async fn launch(url: &str) -> Result<Self> {
+        let path = find_browser()?;
+        // `riff login` holds this lock while its window uses the profile.
+        if config::try_lock(&config::login_lock_path())?.is_none() {
+            bail!("`riff login` is open: close the login window first");
+        }
+        prepare_profile()?;
+        stop_orphans().await?;
+
+        // to_browser: we write, the browser reads it as fd 3.
+        // from_browser: the browser writes fd 4, we read.
+        let (browser_reads, we_write) = make_pipe()?;
+        let (we_read, browser_writes) = make_pipe()?;
+        let (child_in, child_out) = (browser_reads.as_raw_fd(), browser_writes.as_raw_fd());
+        let parent = std::process::id() as libc::pid_t;
+
+        let mut command = tokio::process::Command::new(&path);
+        command
+            .args(common_args())
+            .args(PLAYER_ARGS)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Own process group: the whole browser can be stopped at once, and
+            // closing the terminal does not kill the music.
+            .process_group(0);
+        // SAFETY: only async-signal-safe calls (dup2, prctl, getppid, _exit) run
+        // between fork and exec, as `pre_exec` requires.
         unsafe {
-            libc::kill(-(launched.pid as i32), libc::SIGTERM);
+            command.pre_exec(move || {
+                // The child's ends of the pipes become fd 3 and fd 4 (dup2 clears
+                // CLOEXEC on the copies; the originals close at exec).
+                if libc::dup2(child_in, 3) < 0 || libc::dup2(child_out, 4) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Die with the daemon (the browser ignores a closed pipe).
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The daemon died before prctl: do not run without an owner.
+                if libc::getppid() != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let child =
+            command.spawn().with_context(|| format!("could not start {}", path.display()))?;
+        // Our copies of the child's ends: close them, or we never see EOF.
+        drop((browser_reads, browser_writes));
+
+        let browser = Browser { child, cdp: Arc::new(Cdp::from_pipes(we_write, we_read)?) };
+        // The first answer shows the browser is up. If it exits, the pipe closes
+        // and this fails at once. Dropping `browser` on error stops it.
+        browser
+            .cdp
+            .call(None, "Browser.getVersion", json!({}))
+            .await
+            .context("the player browser did not start")?;
+        Ok(browser)
+    }
+
+    /// `true` while the browser runs and its pipe is open.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None)) && !self.cdp.is_closed()
+    }
+
+    /// Connects to the music.apple.com page, opening one if it is missing.
+    pub async fn music_page(&self) -> Result<Page> {
+        let started = Instant::now();
+        let mut opened_new = false;
+        loop {
+            let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
+            let infos = targets["targetInfos"].as_array().cloned().unwrap_or_default();
+            let music = infos.iter().find(|t| {
+                t["type"] == "page"
+                    && t["url"].as_str().is_some_and(|url| url.contains("music.apple.com"))
+            });
+            if let Some(target_id) = music.and_then(|t| t["targetId"].as_str()) {
+                let attached = self
+                    .cdp
+                    .call(
+                        None,
+                        "Target.attachToTarget",
+                        json!({ "targetId": target_id, "flatten": true }),
+                    )
+                    .await?;
+                let Some(session) = attached["sessionId"].as_str() else {
+                    bail!("the browser did not open a session for the music page");
+                };
+                // With a pipe, nothing activates the page by itself, and a headless
+                // browser does not start media (not even plain audio) on an
+                // inactive page: `play()` would hang forever. Found by testing.
+                self.cdp
+                    .call(None, "Target.activateTarget", json!({ "targetId": target_id }))
+                    .await?;
+                self.cdp.call(Some(session), "Page.bringToFront", json!({})).await?;
+                return Ok(Page { cdp: self.cdp.clone(), session: session.to_string() });
+            }
+            if started.elapsed() > Duration::from_secs(5) && !opened_new {
+                self.cdp.call(None, "Target.createTarget", json!({ "url": MUSIC_URL })).await?;
+                opened_new = true;
+            }
+            if started.elapsed() > Duration::from_secs(15) {
+                bail!("could not find the Apple Music page in the player browser");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// Closes the browser cleanly (stops the music) and waits until it exited.
+    /// Escalates to SIGTERM and SIGKILL if it hangs.
+    pub async fn close(mut self) {
+        // The browser exits before it can answer, so an error here is expected.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.cdp.call(None, "Browser.close", json!({})),
+        )
+        .await;
+        for (wait, signal) in [(5, libc::SIGTERM), (3, libc::SIGKILL), (2, 0)] {
+            let exited =
+                tokio::time::timeout(Duration::from_secs(wait), self.child.wait()).await.is_ok();
+            if exited {
+                return;
+            }
+            if signal != 0
+                && let Some(pid) = self.child.id()
+            {
+                kill_group(pid, signal);
+            }
         }
     }
 }
 
-/// `true` when another browser process holds the profile (for example the
-/// `riff login` window). Chromium keeps a `SingletonLock` link "host-pid".
-fn profile_in_use() -> bool {
-    let Ok(target) = fs::read_link(config::profile_dir().join("SingletonLock")) else {
-        return false;
-    };
-    let target = target.to_string_lossy();
-    let pid = target.rsplit('-').next().and_then(|pid| pid.parse::<u32>().ok());
-    pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+impl Drop for Browser {
+    /// Never leave a browser behind (error paths, panics). After `close` the
+    /// child was waited for, `id()` is `None` and nothing is sent.
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            kill_group(pid, libc::SIGTERM);
+        }
+        // tokio reaps the dropped child in the background: no zombie.
+    }
 }
 
-/// Starts the hidden player on `url` in the background. It keeps running after
-/// riff exits when you detach (`d`), and stops with `q` or `riff stop`.
-///
-/// Headless mode: no window at all, on every desktop. Tested: Widevine (DRM)
-/// and sound (PipeWire) work the same as with a window.
-pub fn launch_hidden(url: &str) -> Result<()> {
-    let browser = find_browser()?;
-    let mut args = common_args();
-    args.extend([
-        "--headless=new".into(),
-        format!("--remote-debugging-port={DEBUG_PORT}"),
-        // Allow music to start without a click inside the page.
-        "--autoplay-policy=no-user-gesture-required".into(),
-        // A hidden window must not be slowed down or paused by the browser.
-        "--disable-background-timer-throttling".into(),
-        "--disable-renderer-backgrounding".into(),
-        "--disable-backgrounding-occluded-windows".into(),
-        // Memory savers: nothing that a music player does not need.
-        "--disable-extensions".into(),
-        "--disable-sync".into(),
-        "--disable-gpu".into(),
-        "--renderer-process-limit=1".into(),
-        // HardwareMediaKeyHandling: no second "brave" media player next to riff's
-        // own (riff already offers MPRIS, see mpris.rs).
-        "--disable-features=Translate,MediaRouter,OptimizationHints,HardwareMediaKeyHandling"
-            .into(),
-        url.to_string(),
-    ]);
-    let mut child = Command::new(&browser)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Own process group: closing the terminal does not kill the music.
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("could not start {}", browser.display()))?;
+// ─── Who uses the profile? ───────────────────────────────────────────────────
 
-    // A finished child stays a "zombie" until someone waits for it. This small
-    // thread waits, and records the exit for `kill_launched`.
-    let exited = Arc::new(AtomicBool::new(false));
-    *LAUNCHED.lock().unwrap() = Some(Launched { pid: child.id(), exited: exited.clone() });
-    std::thread::Builder::new().name("riff-browser-reaper".into()).spawn(move || {
-        let _ = child.wait();
-        exited.store(true, Ordering::SeqCst);
-    })?;
-    Ok(())
+/// A process that holds riff's browser profile (Chromium's `SingletonLock`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileUser {
+    Nobody,
+    /// The `riff login` window.
+    LoginWindow,
+    /// A player browser without an owner: the daemon crashed, or an older riff
+    /// version started it. Safe to stop.
+    Orphan {
+        pid: u32,
+    },
+}
+
+/// Who holds the profile right now.
+fn profile_user() -> ProfileUser {
+    let lock = config::profile_dir().join("SingletonLock");
+    let Ok(target) = fs::read_link(&lock) else { return ProfileUser::Nobody };
+    // The link points to "hostname-pid".
+    let Some(pid) = target.to_string_lossy().rsplit('-').next().and_then(|p| p.parse().ok()) else {
+        return ProfileUser::Nobody;
+    };
+    let profile_flag = format!("--user-data-dir={}", config::profile_dir().display());
+    match fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) => {
+            let args: Vec<String> = cmdline
+                .split(|&b| b == 0)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            if !args.contains(&profile_flag) {
+                // The pid now belongs to another program: the lock is stale.
+                return ProfileUser::Nobody;
+            }
+            if args.iter().any(|arg| *arg == format!("--class={LOGIN_CLASS}")) {
+                ProfileUser::LoginWindow
+            } else {
+                ProfileUser::Orphan { pid }
+            }
+        }
+        Err(_) => ProfileUser::Nobody, // process gone: stale lock
+    }
+}
+
+/// Stops a leftover player browser (see [`ProfileUser::Orphan`]), so a new one
+/// can use the profile. Fails if the login window is open.
+pub async fn stop_orphans() -> Result<()> {
+    match profile_user() {
+        ProfileUser::Nobody => Ok(()),
+        ProfileUser::LoginWindow => {
+            bail!("the `riff login` window is open: close it first")
+        }
+        ProfileUser::Orphan { pid } => {
+            // Its process group if it leads one (riff starts it that way).
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let pgrp = stat
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|p| p.parse::<u32>().ok());
+            let kill = |signal| match pgrp {
+                Some(group) if group == pid => kill_group(pid, signal),
+                // SAFETY: plain syscall on the pid we just checked.
+                _ => unsafe {
+                    libc::kill(pid as i32, signal);
+                },
+            };
+            kill(libc::SIGTERM);
+            let gone = || !Path::new(&format!("/proc/{pid}")).exists();
+            let started = Instant::now();
+            while !gone() && started.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !gone() {
+                kill(libc::SIGKILL);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Opens a normal, visible window of the private profile so you can sign in.
 /// Blocks until that window is closed.
 pub fn run_login() -> Result<()> {
     let browser = find_browser()?;
+    prepare_profile()?;
     // The login uses the full web app, which also refreshes your login cookies.
     let mut args = common_args();
     args.extend([
@@ -270,93 +485,5 @@ pub fn run_login() -> Result<()> {
     if status.code().is_some_and(|code| code != 0) {
         bail!("the login window exited with {status}");
     }
-    Ok(())
-}
-
-// ─── Talking to the running browser ──────────────────────────────────────────
-
-/// `true` when the hidden player is running and answering on [`DEBUG_PORT`].
-pub async fn is_running(http: &reqwest::Client) -> bool {
-    http.get(devtools_url("/json/version"))
-        .timeout(Duration::from_secs(1))
-        .send()
-        .await
-        .is_ok_and(|response| response.status().is_success())
-}
-
-/// Starts the hidden player on `url` if needed and waits until it answers.
-/// A player that is already running is used as it is (whatever page it shows).
-pub async fn ensure_running(http: &reqwest::Client, url: &str) -> Result<()> {
-    if is_running(http).await {
-        return Ok(());
-    }
-    // A browser we started earlier may still be starting: wait for it instead
-    // of starting a second one.
-    if !launched_alive() {
-        if profile_in_use() {
-            bail!("riff's browser profile is in use: close the `riff login` window first");
-        }
-        prepare_profile()?;
-        launch_hidden(url)?;
-    }
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(20) {
-        if is_running(http).await {
-            return Ok(());
-        }
-        if !launched_alive() {
-            bail!("the player browser exited right after starting");
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    kill_launched(); // Do not leave a half-started browser behind.
-    bail!("the player browser did not start within 20 seconds")
-}
-
-/// Returns the WebSocket address of the music.apple.com page.
-/// Opens a new one if the window is there but the page is missing.
-pub async fn page_ws_url(http: &reqwest::Client) -> Result<String> {
-    let started = Instant::now();
-    let mut opened_new = false;
-    loop {
-        let pages: Vec<Value> = http.get(devtools_url("/json/list")).send().await?.json().await?;
-        let music_page = pages.iter().find(|page| {
-            page["type"] == "page"
-                && page["url"].as_str().is_some_and(|url| url.contains("music.apple.com"))
-        });
-        if let Some(url) = music_page.and_then(|page| page["webSocketDebuggerUrl"].as_str()) {
-            return Ok(url.to_string());
-        }
-        if started.elapsed() > Duration::from_secs(5) && !opened_new {
-            // `PUT /json/new?<url>` opens a new page in the browser.
-            http.put(devtools_url(&format!("/json/new?{MUSIC_URL}"))).send().await?;
-            opened_new = true;
-        }
-        if started.elapsed() > Duration::from_secs(15) {
-            bail!("could not find the Apple Music page in the player browser");
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-/// Closes the hidden player cleanly (stops the music) and waits for it to exit.
-pub async fn close(http: &reqwest::Client) -> Result<()> {
-    if !is_running(http).await {
-        return Ok(());
-    }
-    let version: Value = http.get(devtools_url("/json/version")).send().await?.json().await?;
-    let Some(ws_url) = version["webSocketDebuggerUrl"].as_str() else {
-        bail!("the player browser did not report its control address");
-    };
-    let browser = Cdp::connect(ws_url).await?;
-    // The browser exits before it can answer, so an error here is expected.
-    let _ = browser.call("Browser.close", json!({})).await;
-
-    let started = Instant::now();
-    while is_running(http).await && started.elapsed() < Duration::from_secs(5) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // Give the browser a moment to release the profile lock.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     Ok(())
 }
