@@ -16,7 +16,7 @@
 //!  key hints / search box / messages
 //! ```
 //!
-//! Colors live in the constants below; change them to restyle riff.
+//! Colors and keys come from your settings (`settings.rs`, `riff config`).
 
 use ratatui::{
     Frame,
@@ -28,22 +28,41 @@ use ratatui::{
 
 use ratatui_image::{FilterType, Resize, StatefulImage};
 
+use std::cell::Cell;
+
 use crate::{
     app::{App, Focus, ListSource},
     player::Track,
+    settings::{Action, KeyMap, Settings},
 };
 
-/// The album art may use at most this share of the right column's height (percent).
-const ARTWORK_MAX_HEIGHT: u16 = 60;
+thread_local! {
+    /// Colors for this frame: accent, dim, status. Set at the start of [`draw`]
+    /// from the settings, so every helper below can use them.
+    static COLORS: Cell<(Color, Color, Color)> =
+        const { Cell::new((Color::Rgb(250, 45, 72), Color::DarkGray, Color::Yellow)) };
+}
 
-/// Apple Music red, used for highlights.
-const ACCENT: Color = Color::Rgb(250, 45, 72);
-/// Secondary text (artists, durations, hints).
-const DIM: Color = Color::DarkGray;
+/// Highlights, focused panel, progress bar (default: Apple Music red).
+fn accent() -> Color {
+    COLORS.get().0
+}
+
+/// Secondary text: artists, durations, hints.
+fn dim() -> Color {
+    COLORS.get().1
+}
+
+/// Footer messages.
+fn status_color() -> Color {
+    COLORS.get().2
+}
 /// Panels narrower than this hide the lyrics column.
 const MIN_WIDTH_FOR_LYRICS: u16 = 100;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let Settings { accent, dim, status, .. } = app.settings;
+    COLORS.set((accent, dim, status));
     let [main, now_playing, footer] =
         Layout::vertical([Constraint::Min(6), Constraint::Length(4), Constraint::Length(1)])
             .areas(frame.area());
@@ -76,7 +95,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_picker(frame, app);
     }
     if app.show_help {
-        draw_help(frame);
+        draw_help(frame, &app.settings.keys);
     }
 }
 
@@ -97,7 +116,7 @@ fn draw_picker(frame: &mut Frame, app: &mut App) {
     let title = format!("Add \"{}\" to", picker.song.title);
     let list = List::new(items)
         .block(panel(&title, true).title_bottom(
-            Line::styled(" Enter add · Esc cancel ", Style::new().fg(DIM)).centered(),
+            Line::styled(" Enter add · Esc cancel ", Style::new().fg(dim())).centered(),
         ))
         .highlight_style(highlight());
     frame.render_widget(Clear, popup);
@@ -109,7 +128,7 @@ fn panel(title: &str, focused: bool) -> Block<'_> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(if focused { ACCENT } else { DIM }))
+        .border_style(Style::new().fg(if focused { accent() } else { dim() }))
         .title(Span::styled(format!(" {title} "), Style::new().bold()))
 }
 
@@ -130,7 +149,7 @@ fn icon(kind: &str) -> &'static str {
 }
 
 fn highlight() -> Style {
-    Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+    Style::new().fg(Color::Black).bg(accent()).add_modifier(Modifier::BOLD)
 }
 
 fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -185,18 +204,20 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
 fn list_row(track: &Track, playing: bool) -> ListItem<'_> {
     let mut spans = vec![
         if playing {
-            Span::styled("▶ ", Style::new().fg(ACCENT))
+            Span::styled("▶ ", Style::new().fg(accent()))
         } else {
             Span::raw(format!("{} ", icon(&track.kind)))
         },
         Span::raw(track.title.as_str()),
     ];
     if !track.subtitle.is_empty() {
-        spans.push(Span::styled(format!(" — {}", track.subtitle), Style::new().fg(DIM)));
+        spans.push(Span::styled(format!(" — {}", track.subtitle), Style::new().fg(dim())));
     }
     if track.duration > 0.0 {
-        spans
-            .push(Span::styled(format!("  {}", format_time(track.duration)), Style::new().fg(DIM)));
+        spans.push(Span::styled(
+            format!("  {}", format_time(track.duration)),
+            Style::new().fg(dim()),
+        ));
     }
     ListItem::new(Line::from(spans))
 }
@@ -208,7 +229,7 @@ fn artwork_height(app: &App, column: Rect) -> u16 {
     let inner_width = column.width.saturating_sub(2) as u32;
     // Rows needed for a square image as wide as the panel.
     let rows_for_width = (inner_width * cell_w as u32 / cell_h as u32) as u16;
-    let max_rows = (column.height as u32 * ARTWORK_MAX_HEIGHT as u32 / 100) as u16;
+    let max_rows = (column.height as u32 * app.settings.artwork_max_height as u32 / 100) as u16;
     rows_for_width.min(max_rows.saturating_sub(2)) + 2
 }
 
@@ -224,7 +245,7 @@ fn draw_artwork(frame: &mut Frame, app: &mut App, area: Rect) {
         let y = inner.y + inner.height / 2;
         let line = Rect { y, height: 1.min(inner.height), ..inner };
         frame.render_widget(
-            Paragraph::new(Span::styled(text, Style::new().fg(DIM))).alignment(Alignment::Center),
+            Paragraph::new(Span::styled(text, Style::new().fg(dim()))).alignment(Alignment::Center),
             line,
         );
         return;
@@ -242,7 +263,7 @@ fn draw_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     let inner_height = block.inner(area).height as usize;
 
     let message = |text: &str| {
-        Paragraph::new(Span::styled(text.to_string(), Style::new().fg(DIM)))
+        Paragraph::new(Span::styled(text.to_string(), Style::new().fg(dim())))
             .alignment(Alignment::Center)
             .block(panel("Lyrics", false))
     };
@@ -271,9 +292,9 @@ fn draw_lyrics(frame: &mut Frame, app: &App, area: Rect) {
         .take(inner_height.max(1) * 2)
         .map(|(index, line)| {
             let style = if Some(index) == current {
-                Style::new().fg(ACCENT).bold()
+                Style::new().fg(accent()).bold()
             } else if lyrics.synced {
-                Style::new().fg(DIM)
+                Style::new().fg(dim())
             } else {
                 Style::new()
             };
@@ -311,7 +332,8 @@ fn draw_now_playing(frame: &mut Frame, app: &App, area: Rect) {
         None
     };
     if let Some(text) = problem {
-        frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(ACCENT))), info_row);
+        frame
+            .render_widget(Paragraph::new(Span::styled(text, Style::new().fg(accent()))), info_row);
         return;
     }
 
@@ -320,20 +342,23 @@ fn draw_now_playing(frame: &mut Frame, app: &App, area: Rect) {
         Layout::horizontal([Constraint::Min(10), Constraint::Length(34)]).areas(info_row);
 
     let song = if state.title.is_empty() {
-        Line::styled("Nothing playing — press / to search", Style::new().fg(DIM))
+        Line::styled("Nothing playing — press / to search", Style::new().fg(dim()))
     } else {
         let mut details = vec![state.artist.as_str(), state.album.as_str()];
         details.retain(|part| !part.is_empty());
         Line::from(vec![
-            Span::styled(if state.playing { "▶ " } else { "⏸ " }, Style::new().fg(ACCENT)),
+            Span::styled(if state.playing { "▶ " } else { "⏸ " }, Style::new().fg(accent())),
             Span::styled(state.title.as_str(), Style::new().bold()),
-            Span::styled(format!(" — {}", details.join(" · ")), Style::new().fg(DIM)),
-            Span::styled(if app.liked == Some(true) { "  ♥" } else { "" }, Style::new().fg(ACCENT)),
+            Span::styled(format!(" — {}", details.join(" · ")), Style::new().fg(dim())),
+            Span::styled(
+                if app.liked == Some(true) { "  ♥" } else { "" },
+                Style::new().fg(accent()),
+            ),
         ])
     };
     frame.render_widget(Paragraph::new(song), song_area);
 
-    let on_off = |active: bool| Style::new().fg(if active { ACCENT } else { DIM });
+    let on_off = |active: bool| Style::new().fg(if active { accent() } else { dim() });
     let repeat = match state.repeat {
         1 => "repeat one",
         2 => "repeat all",
@@ -354,75 +379,171 @@ fn draw_now_playing(frame: &mut Frame, app: &App, area: Rect) {
     let gauge = LineGauge::default()
         .ratio(ratio)
         .label(format!("{} / {}", format_time(position), format_time(state.duration)))
-        .filled_style(Style::new().fg(ACCENT))
-        .unfilled_style(Style::new().fg(DIM));
+        .filled_style(Style::new().fg(accent()))
+        .unfilled_style(Style::new().fg(dim()));
     frame.render_widget(gauge, progress_row);
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = if let Some(input) = &app.input {
         Line::from(vec![
-            Span::styled(" Search: ", Style::new().fg(ACCENT).bold()),
+            Span::styled(" Search: ", Style::new().fg(accent()).bold()),
             Span::raw(input.as_str()),
-            Span::styled("█", Style::new().fg(ACCENT)),
-            Span::styled("   Enter search · Esc cancel", Style::new().fg(DIM)),
+            Span::styled("█", Style::new().fg(accent())),
+            Span::styled("   Enter search · Esc cancel", Style::new().fg(dim())),
         ])
     } else if let Some(status) = app.status() {
-        Line::styled(format!(" {status}"), Style::new().fg(Color::Yellow))
+        Line::styled(format!(" {status}"), Style::new().fg(status_color()))
     } else {
-        Line::styled(
-            " space play/pause · n/p next/prev · ←/→ seek · +/- volume · / search · L like · a add · ? help · q quit",
-            Style::new().fg(DIM),
-        )
+        Line::styled(footer_hints(&app.settings.keys), Style::new().fg(dim()))
     };
     frame.render_widget(Paragraph::new(line), area);
 }
 
-/// All key bindings, shown with `?`.
-const HELP: &[(&str, &str)] = &[
-    ("space", "play / pause"),
-    ("n / p", "next / previous song"),
-    ("← / →", "seek 10 s back / forward"),
-    ("+ / -", "volume up / down"),
-    ("s", "shuffle on / off"),
-    ("r", "repeat: off → all → one"),
-    ("/", "search Apple Music"),
-    ("j / k  ↓ / ↑", "move down / up"),
-    ("g / G", "go to top / bottom"),
-    ("Enter / l", "open or play the selection"),
-    ("h / Esc", "go back"),
-    ("Tab", "switch panel"),
-    ("u", "refresh playlists and list"),
-    ("L", "like / unlike (selected or playing song)"),
-    ("a", "add song to one of your playlists"),
-    ("J / K", "scroll lyrics"),
-    ("[ / ]", "lyrics timing -/+ 0.5 s"),
-    ("q", "quit and stop the music"),
-    ("d", "quit but keep the music playing"),
+/// Short key hints for the footer, from your keys: `space play/pause · …`.
+fn footer_hints(keys: &KeyMap) -> String {
+    let pair = |a: Action, b: Action| match (keys.first_key(a), keys.first_key(b)) {
+        (Some(a), Some(b)) => Some(format!("{a}/{b}")),
+        _ => None,
+    };
+    let hints = [
+        (keys.first_key(Action::PlayPause), "play/pause"),
+        (pair(Action::Next, Action::Previous), "next/prev"),
+        (pair(Action::SeekBack, Action::SeekForward), "seek"),
+        (pair(Action::VolumeUp, Action::VolumeDown), "volume"),
+        (keys.first_key(Action::Search), "search"),
+        (keys.first_key(Action::Like), "like"),
+        (keys.first_key(Action::AddToPlaylist), "add"),
+        (keys.first_key(Action::Help), "help"),
+        (keys.first_key(Action::Quit), "quit"),
+    ];
+    let parts: Vec<String> = hints
+        .into_iter()
+        .filter_map(|(key, what)| key.map(|key| format!("{key} {what}")))
+        .collect();
+    format!(" {}", parts.join(" · "))
+}
+
+/// Rows of the help window: actions shown together, and what they do.
+const HELP_ROWS: &[(&[Action], &str)] = &[
+    (&[Action::PlayPause], "play / pause"),
+    (&[Action::Next, Action::Previous], "next / previous song"),
+    (&[Action::SeekBack, Action::SeekForward], "seek 10 s back / forward"),
+    (&[Action::VolumeUp, Action::VolumeDown], "volume up / down"),
+    (&[Action::Shuffle], "shuffle on / off"),
+    (&[Action::Repeat], "repeat: off → all → one"),
+    (&[Action::Search], "search (↑/↓: earlier searches)"),
+    (&[Action::Down, Action::Up], "move down / up"),
+    (&[Action::Top, Action::Bottom], "go to top / bottom"),
+    (&[Action::Open], "open or play the selection"),
+    (&[Action::Back], "go back"),
+    (&[Action::SwitchPanel], "switch panel"),
+    (&[Action::Refresh], "refresh playlists and list"),
+    (&[Action::Like], "like / unlike (selected or playing)"),
+    (&[Action::AddToPlaylist], "add song to a playlist"),
+    (&[Action::LyricsDown, Action::LyricsUp], "scroll lyrics down / up"),
+    (&[Action::LyricsEarlier, Action::LyricsLater], "lyrics timing -/+ 0.5 s"),
+    (&[Action::Help], "this help"),
+    (&[Action::Quit], "quit and stop the music"),
+    (&[Action::Detach], "quit, keep the music playing"),
 ];
 
-fn draw_help(frame: &mut Frame) {
+/// All key bindings (from your settings), shown with `?`.
+fn draw_help(frame: &mut Frame, keys: &KeyMap) {
+    let rows: Vec<(String, &str)> = HELP_ROWS
+        .iter()
+        .map(|&(actions, what)| {
+            let parts: Vec<String> = actions
+                .iter()
+                .map(|&action| keys.keys_of(action))
+                .filter(|key| !key.is_empty())
+                .collect();
+            (parts.join(" / "), what)
+        })
+        .filter(|(key, _)| !key.is_empty())
+        .collect();
     let area = frame.area();
-    let width = 60.min(area.width);
-    let height = (HELP.len() as u16 + 4).min(area.height);
+    let width = 64.min(area.width);
+    let height = (rows.len() as u16 + 4).min(area.height);
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,
         width,
         height,
     };
-    let mut lines: Vec<Line> = HELP
+    let mut lines: Vec<Line> = rows
         .iter()
         .map(|(key, action)| {
             Line::from(vec![
-                Span::styled(format!("{key:>14}  "), Style::new().fg(ACCENT).bold()),
+                Span::styled(format!("{key:>20}  "), Style::new().fg(accent()).bold()),
                 Span::raw(*action),
             ])
         })
         .collect();
     lines.push(
-        Line::styled("press any key to close", Style::new().fg(DIM)).alignment(Alignment::Center),
+        Line::styled("press any key to close", Style::new().fg(dim())).alignment(Alignment::Center),
     );
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(panel("Keys", true)), popup);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+    use crate::{app::tests::test_app, settings::ACTIONS};
+
+    #[test]
+    fn every_action_is_in_the_help_window() {
+        for (action, name) in ACTIONS {
+            assert!(HELP_ROWS.iter().any(|(actions, _)| actions.contains(action)), "{name}");
+        }
+    }
+
+    #[test]
+    fn footer_hints_show_your_keys() {
+        let default = Settings::default();
+        assert_eq!(
+            footer_hints(&default.keys),
+            " space play/pause · n/p next/prev · ←/→ seek · +/- volume · / search · \
+             L like · a add · ? help · q quit"
+        );
+        let custom = Settings::parse("[keys]\nplay_pause = [\"x\"]\nlike = []").unwrap();
+        let hints = footer_hints(&custom.keys);
+        assert!(hints.starts_with(" x play/pause") && !hints.contains("like"));
+    }
+
+    /// Draws the whole screen (with help and popup) into memory: no panics,
+    /// custom colors are used.
+    #[test]
+    fn draws_every_screen() {
+        let settings = Settings::parse("[colors]\naccent = \"cyan\"").unwrap();
+        let mut app = test_app(settings);
+        app.state.title = "Tum Hi Ho".into();
+        app.state.catalog_id = "1".into();
+        app.playlists = vec![Track {
+            id: "p.1".into(),
+            kind: "library-playlists".into(),
+            title: "Ishq".into(),
+            editable: true,
+            ..Track::default()
+        }];
+        for (width, height) in [(160, 45), (80, 24), (30, 8)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            app.show_help = true;
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            app.show_help = false;
+            app.on_key(ratatui::crossterm::event::KeyEvent::from(
+                ratatui::crossterm::event::KeyCode::Char('a'),
+            ));
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let text: String =
+                terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("Ishq"), "{width}x{height}");
+            app.picker_popup = None;
+        }
+        assert_eq!(accent(), Color::Cyan);
+    }
 }

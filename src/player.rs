@@ -546,10 +546,12 @@ impl Player {
     // ── Browsing ─────────────────────────────────────────────────────────────
 
     /// Searches the Apple Music catalog: songs first, then albums and playlists.
-    pub async fn search(&self, term: &str) -> Result<Vec<Track>> {
+    /// `limit` results per type (Apple allows 1–25).
+    pub async fn search(&self, term: &str, limit: u32) -> Result<Vec<Track>> {
+        let limit = limit.clamp(1, 25);
         self.run(&format!(
             "const r = await m.api.music('/v1/catalog/{{{{storefrontId}}}}/search', {{
-                 term: {}, types: 'songs,albums,playlists', limit: 20,
+                 term: {}, types: 'songs,albums,playlists', limit: {limit},
              }});
              const res = (r.data && r.data.results) || {{}};
              const out = [];
@@ -684,13 +686,13 @@ impl Player {
         .await
     }
 
-    /// What will play next (up to 500 songs).
-    pub async fn queue(&self) -> Result<Vec<Track>> {
-        self.run(
+    /// What will play next (the first `limit` songs).
+    pub async fn queue(&self, limit: u32) -> Result<Vec<Track>> {
+        self.run(&format!(
             "const items = (m.queue && m.queue.items) || [];
-             return items.slice(0, 500).map(it => {
-                 const a = it.attributes || {};
-                 return {
+             return items.slice(0, {limit}).map(it => {{
+                 const a = it.attributes || {{}};
+                 return {{
                      id: String(it.id),
                      kind: 'queue',
                      title: a.name || it.title || '',
@@ -698,9 +700,9 @@ impl Player {
                      duration: (a.durationInMillis || it.playbackDuration || 0) / 1000,
                      catalog_id: catalogOf(it),
                      editable: false,
-                 };
-             });",
-        )
+                 }};
+             }});",
+        ))
         .await
     }
 }

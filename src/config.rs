@@ -5,7 +5,11 @@
 //! ```text
 //! ~/.local/share/riff/
 //! ├── browser/          # private browser profile (Apple Music login, cookies, Widevine)
+//! ├── search_history    # your last searches, one per line (↑/↓ in the search box)
 //! └── token.json        # cached Apple Music web token (renewed automatically)
+//!
+//! Your own settings (colors, keys, …) are in `~/.config/riff/config.toml`,
+//! see `settings.rs`.
 //! ```
 //!
 //! Change the constants below if you want a different port or window class.
@@ -50,4 +54,9 @@ pub fn profile_dir() -> PathBuf {
 /// Cached web token: `~/.local/share/riff/token.json`.
 pub fn token_file() -> PathBuf {
     data_dir().join("token.json")
+}
+
+/// Your last searches: `~/.local/share/riff/search_history`.
+pub fn search_history_file() -> PathBuf {
+    data_dir().join("search_history")
 }

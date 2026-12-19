@@ -27,17 +27,19 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
+    config,
     lyrics::{self, Lyrics},
     mpris::MprisCmd,
     player::{Player, PlayerState, Track},
+    settings::{Action, Settings},
 };
 
 /// How much one key press changes volume (5 %) and position (10 s).
 const VOLUME_STEP: f64 = 0.05;
 const SEEK_STEP: f64 = 10.0;
 
-/// Album art is downloaded at this size (pixels). Bigger = sharper, more data.
-const ARTWORK_SIZE: u32 = 600;
+/// How many earlier searches are kept (↑/↓ in the search box).
+const SEARCH_HISTORY_MAX: usize = 50;
 
 /// Lyrics: `[` / `]` move the timing by this much (seconds).
 const LYRICS_OFFSET_STEP: f64 = 0.5;
@@ -180,6 +182,15 @@ pub struct App {
 
     /// `Some(text)` while typing a search.
     pub input: Option<String>,
+    /// Earlier searches, oldest first (saved in `config::search_history_file`).
+    search_history: Vec<String>,
+    /// ↑/↓ position in `search_history` while typing (`None` = own text).
+    history_pos: Option<usize>,
+    /// Where the history is saved (`None` in tests: nothing is written).
+    history_file: Option<std::path::PathBuf>,
+
+    /// Colors, keys, limits from `~/.config/riff/config.toml`.
+    pub settings: Settings,
     pub lyrics: Option<Lyrics>,
     /// Song id the lyrics belong to (or are being loaded for).
     lyrics_item: String,
@@ -216,6 +227,7 @@ impl App {
         events: mpsc::UnboundedSender<AppEvent>,
         mpris: watch::Sender<PlayerState>,
         picker: Picker,
+        settings: Settings,
     ) -> Self {
         let mut sidebar = ListState::default();
         sidebar.select(Some(SIDEBAR_SEARCH));
@@ -237,6 +249,10 @@ impl App {
             last_search: None,
             pending: None,
             input: None,
+            search_history: load_search_history(),
+            history_pos: None,
+            history_file: Some(config::search_history_file()),
+            settings,
             lyrics: None,
             lyrics_item: String::new(),
             lyrics_loading: false,
@@ -317,15 +333,16 @@ impl App {
         self.pending = Some(request.clone());
         let player = self.player.clone();
         let events = self.events.clone();
+        let (search_limit, queue_limit) = (self.settings.search_results, self.settings.queue_limit);
         tokio::spawn(async move {
             let result = match &request.source {
-                ListSource::Queue => player.queue().await,
+                ListSource::Queue => player.queue(queue_limit).await,
                 ListSource::Recent => player.recent_songs().await,
                 ListSource::Albums => player.library_albums().await,
                 ListSource::Artists => player.library_artists().await,
                 ListSource::ArtistAlbums { id } => player.artist_albums(id).await,
                 ListSource::Container { kind, id } => player.tracks_of(kind, id).await,
-                ListSource::Search => player.search(&request.title).await,
+                ListSource::Search => player.search(&request.title, search_limit).await,
                 ListSource::Empty => Ok(Vec::new()),
             };
             let result = result.map_err(|e| e.to_string());
@@ -350,12 +367,19 @@ impl App {
         self.lyrics_scroll = 0;
         self.lyrics_offset = 0.0;
         let (http, events, state) = (self.http.clone(), self.events.clone(), self.state.clone());
+        let prefer_latin = self.settings.prefer_latin;
         tokio::spawn(async move {
-            let lyrics =
-                lyrics::fetch(&http, &state.title, &state.artist, &state.album, state.duration)
-                    .await
-                    .ok()
-                    .flatten();
+            let lyrics = lyrics::fetch(
+                &http,
+                &state.title,
+                &state.artist,
+                &state.album,
+                state.duration,
+                prefer_latin,
+            )
+            .await
+            .ok()
+            .flatten();
             let _ = events.send(AppEvent::Lyrics { item_id: state.item_id, lyrics });
         });
     }
@@ -486,7 +510,7 @@ impl App {
         if self.state.authorized && self.state.catalog_id != self.liked_id {
             self.load_liked();
         }
-        match self.state.artwork_url(ARTWORK_SIZE) {
+        match self.state.artwork_url(self.settings.artwork_size) {
             Some(url) if url != self.artwork_url => self.load_artwork(url),
             None if song_changed => {
                 self.artwork = None;
@@ -571,48 +595,87 @@ impl App {
             return;
         }
 
-        match key.code {
-            KeyCode::Char('q') => self.quit = Some(Quit::Stop),
-            KeyCode::Char('d') => self.quit = Some(Quit::Detach),
-            KeyCode::Char('?') => self.show_help = true,
+        // Which key does what comes from the settings (`[keys]`).
+        let Some(action) = self.settings.keys.action(key.code) else { return };
+        match action {
+            Action::Quit => self.quit = Some(Quit::Stop),
+            Action::Detach => self.quit = Some(Quit::Detach),
+            Action::Help => self.show_help = true,
 
             // Playback
-            KeyCode::Char(' ') => self.command(|p| async move { p.toggle_play().await }),
-            KeyCode::Char('n') => self.command(|p| async move { p.next().await }),
-            KeyCode::Char('p') => self.command(|p| async move { p.previous().await }),
-            KeyCode::Right => self.command(|p| async move { p.seek_by(SEEK_STEP).await }),
-            KeyCode::Left => self.command(|p| async move { p.seek_by(-SEEK_STEP).await }),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.change_volume(VOLUME_STEP),
-            KeyCode::Char('-') => self.change_volume(-VOLUME_STEP),
-            KeyCode::Char('s') => self.command(|p| async move { p.toggle_shuffle().await }),
-            KeyCode::Char('r') => self.command(|p| async move { p.cycle_repeat().await }),
+            Action::PlayPause => self.command(|p| async move { p.toggle_play().await }),
+            Action::Next => self.command(|p| async move { p.next().await }),
+            Action::Previous => self.command(|p| async move { p.previous().await }),
+            Action::SeekForward => self.command(|p| async move { p.seek_by(SEEK_STEP).await }),
+            Action::SeekBack => self.command(|p| async move { p.seek_by(-SEEK_STEP).await }),
+            Action::VolumeUp => self.change_volume(VOLUME_STEP),
+            Action::VolumeDown => self.change_volume(-VOLUME_STEP),
+            Action::Shuffle => self.command(|p| async move { p.toggle_shuffle().await }),
+            Action::Repeat => self.command(|p| async move { p.cycle_repeat().await }),
 
             // Your library
-            KeyCode::Char('L') => self.toggle_like(),
-            KeyCode::Char('a') => self.open_picker(),
+            Action::Like => self.toggle_like(),
+            Action::AddToPlaylist => self.open_picker(),
 
             // Lyrics
-            KeyCode::Char('J') => self.scroll_lyrics(1),
-            KeyCode::Char('K') => self.scroll_lyrics(-1),
-            KeyCode::Char(']') => self.lyrics_offset += LYRICS_OFFSET_STEP,
-            KeyCode::Char('[') => self.lyrics_offset -= LYRICS_OFFSET_STEP,
+            Action::LyricsDown => self.scroll_lyrics(1),
+            Action::LyricsUp => self.scroll_lyrics(-1),
+            Action::LyricsLater => self.lyrics_offset += LYRICS_OFFSET_STEP,
+            Action::LyricsEarlier => self.lyrics_offset -= LYRICS_OFFSET_STEP,
 
             // Navigation
-            KeyCode::Char('/') => self.input = Some(String::new()),
-            KeyCode::Tab => {
+            Action::Search => self.open_search(),
+            Action::SwitchPanel => {
                 self.focus = match self.focus {
                     Focus::Sidebar => Focus::List,
                     Focus::List => Focus::Sidebar,
                 }
             }
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('g') | KeyCode::Home => self.move_cursor(isize::MIN),
-            KeyCode::Char('G') | KeyCode::End => self.move_cursor(isize::MAX),
-            KeyCode::Enter | KeyCode::Char('l') => self.activate(),
-            KeyCode::Char('h') | KeyCode::Backspace | KeyCode::Esc => self.back(),
-            KeyCode::Char('u') => self.refresh(),
-            _ => {}
+            Action::Down => self.move_cursor(1),
+            Action::Up => self.move_cursor(-1),
+            Action::Top => self.move_cursor(isize::MIN),
+            Action::Bottom => self.move_cursor(isize::MAX),
+            Action::Open => self.activate(),
+            Action::Back => self.back(),
+            Action::Refresh => self.refresh(),
+        }
+    }
+
+    /// Opens the search box (empty; ↑ brings back earlier searches).
+    fn open_search(&mut self) {
+        self.input = Some(String::new());
+        self.history_pos = None;
+    }
+
+    /// ↑ (`older = true`) / ↓ in the search box: walk through earlier searches.
+    fn browse_history(&mut self, older: bool) {
+        let len = self.search_history.len();
+        if len == 0 {
+            return;
+        }
+        self.history_pos = match (self.history_pos, older) {
+            (None, true) => Some(len - 1),
+            (None, false) => None,
+            (Some(pos), true) => Some(pos.saturating_sub(1)),
+            (Some(pos), false) if pos + 1 < len => Some(pos + 1),
+            (Some(_), false) => None, // past the newest: empty box again
+        };
+        self.input =
+            Some(self.history_pos.map(|pos| self.search_history[pos].clone()).unwrap_or_default());
+    }
+
+    /// Remembers a search (newest last, no duplicates) and saves the list.
+    fn remember_search(&mut self, term: &str) {
+        self.search_history.retain(|old| old != term);
+        self.search_history.push(term.to_string());
+        let extra = self.search_history.len().saturating_sub(SEARCH_HISTORY_MAX);
+        self.search_history.drain(..extra);
+        // Losing the history is not worth an error message.
+        if let Some(path) = &self.history_file {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, self.search_history.join("\n") + "\n");
         }
     }
 
@@ -621,10 +684,13 @@ impl App {
         let Some(input) = self.input.as_mut() else { return };
         match key.code {
             KeyCode::Esc => self.input = None,
+            KeyCode::Up => self.browse_history(true),
+            KeyCode::Down => self.browse_history(false),
             KeyCode::Enter => {
                 let term = input.trim().to_string();
                 self.input = None;
                 if !term.is_empty() {
+                    self.remember_search(&term);
                     self.sidebar.select(Some(SIDEBAR_SEARCH));
                     self.load_list(ListRequest {
                         title: term,
@@ -637,6 +703,8 @@ impl App {
             KeyCode::Backspace => {
                 input.pop();
             }
+            // Ctrl+U clears the box (like in a shell).
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
             KeyCode::Char(c) => input.push(c),
             _ => {}
         }
@@ -717,10 +785,16 @@ impl App {
         let Some(picker) = self.picker_popup.as_mut() else { return };
         let len = picker.playlists.len() as isize;
         let current = picker.state.selected().unwrap_or(0) as isize;
-        let step = match key.code {
-            KeyCode::Char('j') | KeyCode::Down => 1,
-            KeyCode::Char('k') | KeyCode::Up => -1,
-            KeyCode::Enter | KeyCode::Char('l') => {
+        // Esc / Enter always work; the rest follows your keys.
+        let action = match key.code {
+            KeyCode::Esc => Some(Action::Back),
+            KeyCode::Enter => Some(Action::Open),
+            code => self.settings.keys.action(code),
+        };
+        let step = match action {
+            Some(Action::Down) => 1,
+            Some(Action::Up) => -1,
+            Some(Action::Open) => {
                 let Some(picker) = self.picker_popup.take() else { return };
                 let Some(playlist) = picker.playlists.get(current as usize).cloned() else {
                     return;
@@ -728,7 +802,7 @@ impl App {
                 self.add_to_playlist(picker.song, playlist);
                 return;
             }
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') => {
+            Some(Action::Back | Action::Quit) => {
                 self.picker_popup = None;
                 return;
             }
@@ -807,7 +881,7 @@ impl App {
                     self.view = view;
                     self.focus = Focus::List;
                 }
-                None => self.input = Some(String::new()),
+                None => self.open_search(),
             },
             SIDEBAR_QUEUE | SIDEBAR_RECENT | SIDEBAR_ALBUMS | SIDEBAR_ARTISTS => {
                 let source = match index {
@@ -901,5 +975,159 @@ impl App {
             nested: false,
             refresh: true,
         });
+    }
+}
+
+/// Earlier searches from `config::search_history_file` (empty if none yet).
+fn load_search_history() -> Vec<String> {
+    let text = std::fs::read_to_string(config::search_history_file()).unwrap_or_default();
+    let mut terms: Vec<String> =
+        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let extra = terms.len().saturating_sub(SEARCH_HISTORY_MAX);
+    terms.drain(..extra);
+    terms
+}
+
+#[cfg(test)]
+pub mod tests {
+    //! These tests press keys like a user would. They only use keys that do
+    //! not talk to the player, so no browser is started.
+
+    use ratatui::crossterm::event::KeyEvent;
+
+    use super::*;
+
+    /// An app with default settings, no saved searches and no files written.
+    pub fn test_app(settings: Settings) -> App {
+        let (events, _) = mpsc::unbounded_channel();
+        let (mpris, _) = watch::channel(PlayerState::default());
+        let player = Arc::new(Player::new(reqwest::Client::new()));
+        let mut app =
+            App::new(player, reqwest::Client::new(), events, mpris, Picker::halfblocks(), settings);
+        app.search_history.clear();
+        app.history_file = None;
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn playlist(name: &str, editable: bool) -> Track {
+        Track {
+            id: format!("p.{name}"),
+            kind: "library-playlists".into(),
+            title: name.into(),
+            editable,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn moves_in_the_sidebar_and_switches_panels() {
+        let mut app = test_app(Settings::default());
+        app.playlists = vec![playlist("Ishq", true)];
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.sidebar.selected(), Some(SIDEBAR_RECENT));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.sidebar.selected(), Some(SIDEBAR_FIXED)); // the playlist
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.sidebar.selected(), Some(SIDEBAR_SEARCH));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::List);
+        press(&mut app, KeyCode::Char('j')); // empty list: nothing happens
+        assert_eq!(app.sidebar_entries()[..SIDEBAR_FIXED], SIDEBAR_NAMES);
+    }
+
+    #[test]
+    fn custom_keys_replace_the_defaults() {
+        let settings = Settings::parse("[keys]\ndown = [\"x\"]\nquit = [\"Q\"]").unwrap();
+        let mut app = test_app(settings);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.sidebar.selected(), Some(SIDEBAR_SEARCH));
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.sidebar.selected(), Some(SIDEBAR_QUEUE));
+        press(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.quit, None);
+        press(&mut app, KeyCode::Char('Q'));
+        assert_eq!(app.quit, Some(Quit::Stop));
+    }
+
+    #[test]
+    fn quit_keys() {
+        let mut app = test_app(Settings::default());
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.quit, Some(Quit::Detach));
+        let mut app = test_app(Settings::default());
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.quit, Some(Quit::Stop));
+    }
+
+    #[test]
+    fn search_box_typing_and_history() {
+        let mut app = test_app(Settings::default());
+        app.remember_search("arijit");
+        app.remember_search("nusrat");
+        app.remember_search("arijit"); // moves to the end, no duplicate
+        assert_eq!(app.search_history, ["nusrat", "arijit"]);
+
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(app.input.as_deref(), Some(""));
+        press(&mut app, KeyCode::Char('q')); // typed, does not quit
+        assert_eq!((app.input.as_deref(), app.quit), (Some("q"), None));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.input.as_deref(), Some("arijit"));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up); // stays at the oldest
+        assert_eq!(app.input.as_deref(), Some("nusrat"));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.input.as_deref(), Some("arijit"));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.input.as_deref(), Some("")); // past the newest
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.input, None);
+    }
+
+    #[test]
+    fn search_history_is_capped() {
+        let mut app = test_app(Settings::default());
+        for n in 0..SEARCH_HISTORY_MAX + 5 {
+            app.remember_search(&format!("term {n}"));
+        }
+        assert_eq!(app.search_history.len(), SEARCH_HISTORY_MAX);
+        assert_eq!(app.search_history[0], "term 5");
+    }
+
+    #[test]
+    fn help_and_lyrics_offset() {
+        let mut app = test_app(Settings::default());
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.show_help);
+        press(&mut app, KeyCode::Char('q')); // any key closes help, does not quit
+        assert!(!app.show_help && app.quit.is_none());
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.lyrics_offset, 0.5);
+    }
+
+    #[test]
+    fn add_to_playlist_popup_lists_only_editable_playlists() {
+        let mut app = test_app(Settings::default());
+        app.playlists = vec![playlist("Mix", false), playlist("Ishq", true), playlist("ENG", true)];
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.picker_popup.is_none()); // nothing playing or selected yet
+        app.state.title = "Tum Hi Ho".into();
+        app.state.catalog_id = "1".into();
+        press(&mut app, KeyCode::Char('a'));
+        let picker = app.picker_popup.as_ref().unwrap();
+        let names: Vec<_> = picker.playlists.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!((names, picker.song.title.as_str()), (vec!["Ishq", "ENG"], "Tum Hi Ho"));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j')); // stops at the last one
+        assert_eq!(app.picker_popup.as_ref().unwrap().state.selected(), Some(1));
+        press(&mut app, KeyCode::Char('q')); // closes the popup, does not quit
+        assert!(app.picker_popup.is_none() && app.quit.is_none());
     }
 }

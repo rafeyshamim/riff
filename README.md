@@ -58,6 +58,16 @@ seek, drag the position slider, and set volume, shuffle and repeat.
 Lyrics in Latin letters (Hinglish) are preferred over Devanagari/Urdu script,
 which terminals cannot draw properly.
 
+### Settings
+
+`riff config` creates `~/.config/riff/config.toml` with every option and its
+default: colors, album art size, lyrics script preference, search / queue
+limits and all keys. Delete a line to get its default back. Mistakes (unknown
+color, key used twice, typo in a name) are reported before riff starts.
+
+In the search box, `↑` / `↓` bring back earlier searches (saved in
+`~/.local/share/riff/search_history`), `Ctrl+U` clears it.
+
 ### Keys (press `?` inside riff)
 
 | key            | action                             |
@@ -87,24 +97,24 @@ Each file starts with a comment that explains it. Read them in this order:
 ```
 src/
 ├── main.rs     command line + main loop (keys, events, redraw)
-├── config.rs   port 9333, paths, window class, browser list   ← easy settings
+├── config.rs   port 9333, paths, window class, browser list
+├── settings.rs your config.toml: colors, keys, limits (with tests)  ← easy settings
 ├── browser.rs  start / find / stop the hidden browser, Widevine setup
 ├── cdp.rs      tiny DevTools Protocol client (WebSocket + JSON)
 ├── player.rs   light-mode start-up + every Apple Music command (MusicKit JS)
 ├── token.rs    saved web token + session refresh schedule (with tests)
 ├── lyrics.rs   LRCLIB lookup + LRC parser (with tests)
 ├── mpris.rs    media keys / bar integration
-├── app.rs      app state, what each key does
-└── ui.rs       drawing; colors at the top (ACCENT, DIM)  ← easy restyle
+├── app.rs      app state, what each key does (with tests)
+└── ui.rs       drawing; colors come from settings (with render tests)
 ```
 
 ### Common changes
 
 | I want to…                    | change                                               |
 |-------------------------------|------------------------------------------------------|
-| change a key                  | `on_key` in `src/app.rs` (and the `HELP` list in `src/ui.rs`) |
-| change colors                 | `ACCENT` / `DIM` in `src/ui.rs`                      |
-| album art size                | `ARTWORK_MAX_HEIGHT` in `src/ui.rs`, `ARTWORK_SIZE` in `src/app.rs` |
+| change a key, colors, art size | `riff config`, then edit `~/.config/riff/config.toml` |
+| add a new key action          | `Action` + `ACTIONS` + `DEFAULT_FILE` in `src/settings.rs`, `on_key` in `src/app.rs`, `HELP_ROWS` in `src/ui.rs` |
 | seek / volume step            | `SEEK_STEP` / `VOLUME_STEP` in `src/app.rs`          |
 | add a MusicKit feature        | copy a function in `src/player.rs`                   |
 | use another browser           | `RIFF_BROWSER=/path/to/chrome riff`                  |

@@ -6,6 +6,7 @@
 //! |--------------|--------------------------------------------------------|
 //! | `main.rs`    | command line (`riff`, `login`, `stop`, `status`), main loop |
 //! | `config.rs`  | ports, paths, window class                             |
+//! | `settings.rs`| your settings file `~/.config/riff/config.toml`          |
 //! | `browser.rs` | start / find / stop the hidden browser                 |
 //! | `cdp.rs`     | talk to the browser (Chrome DevTools Protocol)         |
 //! | `player.rs`  | light-mode start-up + Apple Music commands (MusicKit JS) |
@@ -22,6 +23,7 @@ mod config;
 mod lyrics;
 mod mpris;
 mod player;
+mod settings;
 mod token;
 mod ui;
 
@@ -46,6 +48,7 @@ USAGE:
     riff login      sign in to Apple Music (first time only)
     riff stop       stop music that keeps playing after `d` (detach)
     riff status     print what is playing (starts the player if needed)
+    riff config     create the settings file (colors, keys, …) and show where it is
     riff --help     show this text
     riff --version  show the version
 
@@ -81,6 +84,20 @@ async fn main() -> Result<()> {
             let code = args[1..].join(" ");
             let value = Player::new(http_client()?).eval(&code).await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+        Some("config") => {
+            let (path, created) = settings::write_default()?;
+            if created {
+                println!(
+                    "Created {} with all defaults. Edit it, then restart riff.",
+                    path.display()
+                );
+            } else {
+                println!("Your settings file: {}", path.display());
+                settings::load()?; // Report mistakes now rather than at the next start.
+                println!("It is valid.");
+            }
             Ok(())
         }
         Some("-h" | "--help" | "help") => {
@@ -126,6 +143,8 @@ async fn login() -> Result<()> {
 
 /// `riff`: the terminal player.
 async fn run_tui() -> Result<()> {
+    // Read settings first: a mistake in the file is reported before anything starts.
+    let settings = settings::load()?;
     let http = http_client()?;
     let player = Arc::new(Player::new(http.clone()));
     let (events_tx, mut events) = mpsc::unbounded_channel::<AppEvent>();
@@ -158,7 +177,7 @@ async fn run_tui() -> Result<()> {
     // Ask the terminal which image protocol it supports (kitty, sixel, …).
     // This must happen before key events are read. Falls back to colored blocks.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    let mut app = App::new(player, http.clone(), events_tx, mpris, picker);
+    let mut app = App::new(player, http.clone(), events_tx, mpris, picker, settings);
     let mut keys = EventStream::new();
     let mut redraw = tokio::time::interval(REDRAW_INTERVAL);
 

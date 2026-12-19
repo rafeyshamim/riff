@@ -71,6 +71,7 @@ pub async fn fetch(
     artist: &str,
     album: &str,
     duration: f64,
+    prefer_latin: bool,
 ) -> Result<Option<Lyrics>> {
     let mut records = Vec::new();
 
@@ -91,10 +92,12 @@ pub async fn fetch(
     }
 
     // Search with the full artist first, then with only the first name.
-    // Stop as soon as there are synced lyrics in Latin letters.
+    // Stop as soon as there are synced lyrics (in Latin letters, if preferred).
+    let good_enough = |r: &Record| {
+        has_synced(r) && (!prefer_latin || r.synced_lyrics.as_deref().is_some_and(is_latin))
+    };
     for search_artist in [artist, main_artist(artist)] {
-        if records.iter().any(|r| has_synced(r) && r.synced_lyrics.as_deref().is_some_and(is_latin))
-        {
+        if records.iter().any(good_enough) {
             break;
         }
         let search = Url::parse_with_params(
@@ -112,7 +115,7 @@ pub async fn fetch(
         records.extend(found);
     }
 
-    Ok(best(records))
+    Ok(best(records, prefer_latin))
 }
 
 fn has_synced(record: &Record) -> bool {
@@ -132,24 +135,26 @@ fn is_latin(text: &str) -> bool {
     letters > 0 && latin * 10 >= letters * 8
 }
 
-/// The first text in Latin letters, or else the first text at all.
-fn prefer_latin<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
-    texts.clone().find(|text| is_latin(text)).or_else(|| texts.into_iter().next())
+/// The first text in Latin letters (when `latin_first`), or else the first text.
+fn pick<'a>(texts: impl Iterator<Item = &'a str> + Clone, latin_first: bool) -> Option<&'a str> {
+    let latin = if latin_first { texts.clone().find(|text| is_latin(text)) } else { None };
+    latin.or_else(|| texts.into_iter().next())
 }
 
 /// Picks the best record: synced lyrics, then plain lyrics, then instrumental.
-/// Within each, Latin-letter lyrics come first (see [`is_latin`]).
-fn best(records: Vec<Record>) -> Option<Lyrics> {
+/// Within each, Latin-letter lyrics come first if `prefer_latin` (see [`is_latin`]).
+fn best(records: Vec<Record>, prefer_latin: bool) -> Option<Lyrics> {
     let synced =
         records.iter().filter(|r| has_synced(r)).filter_map(|r| r.synced_lyrics.as_deref());
-    if let Some(text) = prefer_latin(synced) {
+    if let Some(text) = pick(synced, prefer_latin) {
         return Some(Lyrics { lines: parse_lrc(text), synced: true });
     }
-    let plain = prefer_latin(
+    let plain = pick(
         records
             .iter()
             .filter_map(|r| r.plain_lyrics.as_deref())
             .filter(|text| !text.trim().is_empty()),
+        prefer_latin,
     );
     if let Some(text) = plain {
         let lines =
@@ -231,7 +236,7 @@ mod tests {
             plain_lyrics: None,
             instrumental: false,
         };
-        let lyrics = best(vec![wrong, good]).unwrap();
+        let lyrics = best(vec![wrong, good], true).unwrap();
         assert!(lyrics.synced);
         assert_eq!(lyrics.lines[0].text, "hello");
         assert_eq!(main_artist("Mithoon & Arijit Singh"), "Mithoon");
@@ -244,10 +249,12 @@ mod tests {
             plain_lyrics: None,
             instrumental: false,
         };
-        let lyrics = best(vec![record("तुम ही हो"), record("Tum hi ho")]).unwrap();
-        assert_eq!(lyrics.lines[0].text, "Tum hi ho");
+        let both = || vec![record("तुम ही हो"), record("Tum hi ho")];
+        assert_eq!(best(both(), true).unwrap().lines[0].text, "Tum hi ho");
+        // Setting off: the first (best matching) record wins.
+        assert_eq!(best(both(), false).unwrap().lines[0].text, "तुम ही हो");
         // No Latin version: the other script is still used.
-        let lyrics = best(vec![record("बिना माही")]).unwrap();
+        let lyrics = best(vec![record("बिना माही")], true).unwrap();
         assert_eq!(lyrics.lines[0].text, "बिना माही");
         assert!(is_latin("Café, 2 times!") && !is_latin("ماہی وے"));
     }
