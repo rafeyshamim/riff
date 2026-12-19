@@ -28,6 +28,7 @@
 
 mod app;
 mod browser;
+mod cache;
 mod cdp;
 mod client;
 mod config;
@@ -176,6 +177,8 @@ async fn login() -> Result<()> {
     println!("2. Play any song for a second to check that sound works.");
     println!("3. Close the window. Then run `riff`.");
     tokio::task::spawn_blocking(browser::run_login).await??;
+    // It may be another Apple account: forget the saved library and lyrics.
+    let _ = std::fs::remove_dir_all(cache::cache_dir());
     // Signing in refreshed the session; the next start uses light mode directly.
     if let Some(saved) = token::load() {
         token::save(&token::WebToken { refreshed_at: token::now(), logged_in: true, ..saved })?;
@@ -250,9 +253,11 @@ async fn run_tui() -> Result<()> {
             Some(event) = events.recv() => app.on_event(event),
             _ = redraw.tick() => {}
         }
+        app.save_caches(false);
     };
 
     ratatui::restore();
+    app.save_caches(true);
     poller.abort();
 
     match result? {

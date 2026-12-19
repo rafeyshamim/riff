@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use reqwest::{StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const API: &str = "https://lrclib.net/api";
 
@@ -37,14 +37,14 @@ pub async fn read_limited(mut response: reqwest::Response, max: usize) -> Result
 }
 
 /// One lyric line. `time` is in seconds (0 for unsynced lyrics).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub time: f64,
     pub text: String,
 }
 
 /// Lyrics of one song.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
     /// `true` when every line has a timestamp (karaoke style scrolling).

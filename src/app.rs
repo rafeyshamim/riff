@@ -27,10 +27,11 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use tokio::sync::mpsc;
 
 use crate::{
+    cache,
     client::Remote,
     config,
     lyrics::{self, Lyrics},
-    player::{PlayerState, Track},
+    player::{self, PlayerState, Track},
     settings::{Action, Settings},
 };
 
@@ -43,6 +44,15 @@ const SEEK_STEP: f64 = 10.0;
 const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ARTWORK_PIXELS: u32 = 4096;
 const MAX_ARTWORK_MEMORY: u64 = 128 * 1024 * 1024;
+
+/// The library is loaded again in the background this often while riff is open.
+const PREFETCH_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Playlists whose songs are loaded ahead of time (the first ones in the sidebar).
+const PREFETCH_PLAYLISTS: usize = 20;
+/// Requests at once while loading ahead (gentle on Apple's servers).
+const PREFETCH_PARALLEL: usize = 3;
+/// Changed caches are written to disk at most this often.
+const CACHE_SAVE_EVERY: Duration = Duration::from_secs(3);
 
 /// How many earlier searches are kept (↑/↓ in the search box).
 const SEARCH_HISTORY_MAX: usize = 50;
@@ -70,8 +80,11 @@ pub enum AppEvent {
     Playlists(Result<Vec<Track>, String>),
     /// A list (search results, queue, album, playlist) finished loading.
     List { request: ListRequest, result: Result<Vec<Track>, String> },
-    /// Lyrics for the song with this id (`None` = not found).
-    Lyrics { item_id: String, lyrics: Option<Lyrics> },
+    /// Lyrics for the song with this id (`None` = not found). `complete`:
+    /// the lookup worked (a network error is not remembered as "no lyrics").
+    Lyrics { item_id: String, lyrics: Option<Lyrics>, complete: bool },
+    /// A list loaded ahead of time, for the cache (`key` as in `list_key`).
+    Prefetched { key: String, source: ListSource, items: Vec<Track> },
     /// Album art downloaded from `url` (`None` = failed).
     Artwork { url: String, image: Option<DynamicImage> },
     /// A short message for the footer, for example an error.
@@ -211,6 +224,15 @@ pub struct App {
     /// `Some` while the "add to playlist" popup is open.
     pub picker_popup: Option<PlaylistPicker>,
 
+    /// Lists and lyrics remembered on disk (see cache.rs).
+    lists: cache::Lists,
+    lyrics_cache: cache::LyricsStore,
+    last_cache_save: Instant,
+    /// When the library was last loaded ahead of time (`None` = not yet).
+    prefetched_at: Option<Instant>,
+    /// Song whose follower (next in the queue) was already loaded ahead.
+    lookahead_for: String,
+
     /// Draws images in the terminal (kitty, sixel, … or colored blocks).
     picker: Picker,
     /// The current album art, ready to draw.
@@ -233,6 +255,9 @@ impl App {
     ) -> Self {
         let mut sidebar = ListState::default();
         sidebar.select(Some(SIDEBAR_SEARCH));
+        let mut lists = cache::load_lists();
+        // The sidebar shows your playlists at once, before Apple answers.
+        let playlists = lists.get(PLAYLISTS_KEY).unwrap_or_default();
         Self {
             player,
             http,
@@ -241,7 +266,7 @@ impl App {
             state_at: Instant::now(),
             connection_error: None,
             got_state: false,
-            playlists: Vec::new(),
+            playlists,
             playlists_requested: false,
             sidebar,
             focus: Focus::Sidebar,
@@ -263,6 +288,11 @@ impl App {
             liked: None,
             liked_id: String::new(),
             picker_popup: None,
+            lists,
+            lyrics_cache: cache::load_lyrics(),
+            last_cache_save: Instant::now(),
+            prefetched_at: None,
+            lookahead_for: String::new(),
             picker,
             artwork: None,
             artwork_url: String::new(),
@@ -328,27 +358,151 @@ impl App {
         });
     }
 
-    /// Starts loading a list in the background (see [`AppEvent::List`]).
+    /// Opens a list: from the cache at once if it is there (then a fresh copy
+    /// is loaded quietly in the background), else loads it first.
     fn load_list(&mut self, request: ListRequest) {
-        self.set_status(format!("Loading {}…", request.title));
+        if !request.refresh
+            && let Some(key) = list_key(&request)
+            && let Some(items) = self.lists.get(&key)
+        {
+            self.status = None;
+            self.show_list(&request, items);
+            self.fetch_list(ListRequest { refresh: true, nested: false, ..request });
+            return;
+        }
+        if !request.refresh {
+            self.set_status(format!("Loading {}…", request.title));
+        }
+        self.fetch_list(request);
+    }
+
+    /// Loads a list from Apple in the background (see [`AppEvent::List`]).
+    fn fetch_list(&mut self, request: ListRequest) {
         self.pending = Some(request.clone());
         let player = self.player.clone();
         let events = self.events.clone();
         let (search_limit, queue_limit) = (self.settings.search_results, self.settings.queue_limit);
         tokio::spawn(async move {
-            let result = match &request.source {
-                ListSource::Queue => player.queue(queue_limit).await,
-                ListSource::Recent => player.recent_songs().await,
-                ListSource::Albums => player.library_albums().await,
-                ListSource::Artists => player.library_artists().await,
-                ListSource::ArtistAlbums { id } => player.artist_albums(id).await,
-                ListSource::Container { kind, id } => player.tracks_of(kind, id).await,
-                ListSource::Search => player.search(&request.title, search_limit).await,
-                ListSource::Empty => Ok(Vec::new()),
-            };
-            let result = result.map_err(|e| e.to_string());
+            let result =
+                fetch_source(&player, &request.source, &request.title, search_limit, queue_limit)
+                    .await
+                    .map_err(|e| e.to_string());
             let _ = events.send(AppEvent::List { request, result });
         });
+    }
+
+    /// Loads your library ahead of time, so every list opens instantly:
+    /// Recently Played, Albums, Artists and the songs of your playlists.
+    /// Runs in the background, a few requests at a time.
+    fn prefetch_library(&mut self) {
+        self.prefetched_at = Some(Instant::now());
+        let (player, events) = (self.player.clone(), self.events.clone());
+        let playlists: Vec<Track> =
+            self.playlists.iter().take(PREFETCH_PLAYLISTS).cloned().collect();
+        tokio::spawn(async move {
+            let mut sources = vec![
+                ("Recently Played".to_string(), ListSource::Recent),
+                ("Albums".to_string(), ListSource::Albums),
+                ("Artists".to_string(), ListSource::Artists),
+            ];
+            sources.extend(
+                playlists
+                    .into_iter()
+                    .map(|p| (p.title, ListSource::Container { kind: p.kind, id: p.id })),
+            );
+            for chunk in sources.chunks(PREFETCH_PARALLEL) {
+                let loads = chunk.iter().map(|(title, source)| {
+                    let player = player.clone();
+                    async move { (title, source, fetch_source(&player, source, title, 0, 0).await) }
+                });
+                for (title, source, result) in futures_util::future::join_all(loads).await {
+                    let Ok(items) = result else { continue }; // tried again next time
+                    let request = ListRequest {
+                        title: title.clone(),
+                        source: source.clone(),
+                        nested: false,
+                        refresh: true,
+                    };
+                    if let Some(key) = list_key(&request) {
+                        let event = AppEvent::Prefetched { key, source: source.clone(), items };
+                        if events.send(event).is_err() {
+                            return; // riff is closing
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Loads lyrics and album art of the next song in the queue ahead of time,
+    /// so they appear at once when it starts.
+    fn prefetch_next_song(&mut self) {
+        let position = self.state.queue_position;
+        if position < 0 || self.lookahead_for == self.state.item_id {
+            return;
+        }
+        self.lookahead_for = self.state.item_id.clone();
+        let (player, http, events) = (self.player.clone(), self.http.clone(), self.events.clone());
+        let (prefer_latin, art_size) = (self.settings.prefer_latin, self.settings.artwork_size);
+        tokio::spawn(async move {
+            let Ok(queue) = player.queue(position as u32 + 2).await else { return };
+            let Some(next) = queue.get(position as usize + 1) else { return };
+            if let Some(url) = player::sized_artwork(&next.artwork, art_size)
+                && !cache::art_path(&url).exists()
+                && let Ok(response) = http.get(&url).send().await.and_then(|r| r.error_for_status())
+                && let Ok(bytes) = lyrics::read_limited(response, MAX_ARTWORK_BYTES).await
+            {
+                // Only real pictures are kept; decoding stays off the async threads.
+                let _ = tokio::task::spawn_blocking(move || {
+                    if decode_artwork(&bytes).is_some() {
+                        cache::save_art(&url, &bytes);
+                    }
+                })
+                .await;
+            }
+            let found = lyrics::fetch(
+                &http,
+                &next.title,
+                &next.subtitle,
+                &next.album,
+                next.duration,
+                prefer_latin,
+            )
+            .await;
+            if let Ok(lyrics) = found {
+                let _ = events.send(AppEvent::Lyrics {
+                    item_id: next.id.clone(),
+                    lyrics,
+                    complete: true,
+                });
+            }
+        });
+    }
+
+    /// Writes changed caches to disk (at most every few seconds, off the UI
+    /// thread). `now`: right away, and wait for it (when riff closes).
+    pub fn save_caches(&mut self, now: bool) {
+        if !now && self.last_cache_save.elapsed() < CACHE_SAVE_EVERY {
+            return;
+        }
+        let snapshots: Vec<_> = [self.lists.take_snapshot(), self.lyrics_cache.take_snapshot()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if snapshots.is_empty() {
+            return;
+        }
+        self.last_cache_save = Instant::now();
+        let write = move || {
+            for (path, bytes) in snapshots {
+                cache::write_private(&path, &bytes);
+            }
+        };
+        if now {
+            write();
+        } else {
+            tokio::task::spawn_blocking(write);
+        }
     }
 
     fn load_playlists(&mut self) {
@@ -367,6 +521,12 @@ impl App {
         self.lyrics_loading = true;
         self.lyrics_scroll = 0;
         self.lyrics_offset = 0.0;
+        // Seen before (or loaded ahead): show at once.
+        if let Some(cached) = self.lyrics_cache.get(&self.lyrics_item) {
+            self.lyrics = cached;
+            self.lyrics_loading = false;
+            return;
+        }
         let (http, events, state) = (self.http.clone(), self.events.clone(), self.state.clone());
         let prefer_latin = self.settings.prefer_latin;
         tokio::spawn(async move {
@@ -378,10 +538,10 @@ impl App {
                 state.duration,
                 prefer_latin,
             )
-            .await
-            .ok()
-            .flatten();
-            let _ = events.send(AppEvent::Lyrics { item_id: state.item_id, lyrics });
+            .await;
+            let complete = lyrics.is_ok();
+            let lyrics = lyrics.ok().flatten();
+            let _ = events.send(AppEvent::Lyrics { item_id: state.item_id, lyrics, complete });
         });
     }
 
@@ -400,11 +560,29 @@ impl App {
         });
     }
 
-    /// Downloads and decodes album art in the background.
+    /// Loads album art in the background: from the disk cache (milliseconds)
+    /// or downloaded (then saved for next time).
     fn load_artwork(&mut self, url: String) {
         self.artwork_url = url.clone();
         let (http, events) = (self.http.clone(), self.events.clone());
         tokio::spawn(async move {
+            let path = cache::art_path(&url);
+            let cached = tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path).ok()?;
+                // Mark as recently used, so the cache keeps it.
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+                decode_artwork(&bytes)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(image) = cached {
+                let _ = events.send(AppEvent::Artwork { url, image: Some(image) });
+                return;
+            }
             let bytes = match http.get(&url).send().await.and_then(|r| r.error_for_status()) {
                 Ok(response) => lyrics::read_limited(response, MAX_ARTWORK_BYTES).await.ok(),
                 Err(_) => None,
@@ -412,7 +590,17 @@ impl App {
             // Decoding a JPEG takes a few milliseconds: keep it off the async threads.
             let image = match bytes {
                 Some(bytes) => {
-                    tokio::task::spawn_blocking(move || decode_artwork(&bytes)).await.ok().flatten()
+                    let url = url.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let image = decode_artwork(&bytes);
+                        if image.is_some() {
+                            cache::save_art(&url, &bytes);
+                        }
+                        image
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 }
                 None => None,
             };
@@ -435,17 +623,48 @@ impl App {
                 self.got_state = true;
                 self.connection_error = Some(error);
             }
-            AppEvent::Playlists(Ok(playlists)) => self.playlists = playlists,
+            AppEvent::Playlists(Ok(playlists)) => {
+                self.lists.put(PLAYLISTS_KEY.into(), playlists.clone());
+                // Keep the sidebar cursor on the same entry if possible.
+                self.playlists = playlists;
+                let max = SIDEBAR_FIXED + self.playlists.len();
+                if self.sidebar.selected().is_some_and(|i| i >= max) {
+                    self.sidebar.select(Some(max - 1));
+                }
+                let due = self.prefetched_at.is_none_or(|at| at.elapsed() > PREFETCH_EVERY);
+                if due {
+                    self.prefetch_library();
+                }
+            }
             AppEvent::Playlists(Err(error)) => {
                 // Try again on the next update.
                 self.playlists_requested = false;
                 self.set_status(format!("Could not load playlists: {error}"));
             }
             AppEvent::List { request, result } => self.on_list(request, result),
-            AppEvent::Lyrics { item_id, lyrics } => {
+            AppEvent::Lyrics { item_id, lyrics, complete } => {
+                if complete && !item_id.is_empty() {
+                    self.lyrics_cache.put(item_id.clone(), lyrics.clone());
+                }
                 if item_id == self.lyrics_item {
                     self.lyrics = lyrics;
                     self.lyrics_loading = false;
+                }
+            }
+            AppEvent::Prefetched { key, source, items } => {
+                if cache::cacheable(&items) {
+                    self.lists.put(key, items.clone());
+                }
+                // The list on screen gets the fresh copy too (cursor stays).
+                if self.view.source == source && self.pending.is_none() && self.view.items != items
+                {
+                    let request = ListRequest {
+                        title: self.view.title.clone(),
+                        source,
+                        nested: false,
+                        refresh: true,
+                    };
+                    self.show_list(&request, items);
                 }
             }
             AppEvent::Artwork { url, image } => {
@@ -474,8 +693,14 @@ impl App {
         self.state = state;
         self.state_at = Instant::now();
 
-        if self.state.authorized && !self.playlists_requested {
+        // Playlists first; when they arrive the rest of the library is loaded
+        // ahead (and again every 15 minutes).
+        let refresh_due = self.prefetched_at.is_some_and(|at| at.elapsed() > PREFETCH_EVERY);
+        if self.state.authorized && (!self.playlists_requested || refresh_due) {
             self.load_playlists();
+        }
+        if self.state.authorized && !self.state.item_id.is_empty() {
+            self.prefetch_next_song();
         }
         // Wait until the title is known; it can arrive a moment after the id.
         if !self.state.item_id.is_empty()
@@ -506,6 +731,13 @@ impl App {
     }
 
     fn on_list(&mut self, request: ListRequest, result: Result<Vec<Track>, String>) {
+        // Remember every good answer, even one the user no longer waits for.
+        if let Ok(items) = &result
+            && let Some(key) = list_key(&request)
+            && cache::cacheable(items)
+        {
+            self.lists.put(key, items.clone());
+        }
         if self.pending.as_ref() != Some(&request) {
             return; // An older request; the user already asked for something else.
         }
@@ -514,37 +746,50 @@ impl App {
             return; // The user went to another list while it was reloading.
         }
         match result {
+            // A quiet refresh with nothing new: leave the screen alone.
+            Ok(items) if request.refresh && items == self.view.items => {}
             Ok(items) => {
-                self.status = None;
-                // Keep the cursor position when only refreshing the same list.
-                let keep = (self.view.source == request.source && !request.nested)
-                    .then(|| self.view.state.selected())
-                    .flatten()
-                    .filter(|&index| index < items.len());
-                let title = match request.source {
-                    ListSource::Search => format!("Search: {}", request.title),
-                    _ => request.title.clone(),
-                };
-                let mut view = ListView::new(title, request.source.clone(), items);
-                if keep.is_some() {
-                    view.state.select(keep);
-                }
-                if request.refresh {
-                    self.view = view;
-                } else if request.nested {
-                    self.history.push(std::mem::replace(&mut self.view, view));
-                } else {
-                    self.history.clear();
-                    self.view = view;
-                }
-                if request.source == ListSource::Search {
-                    self.last_search = Some(self.view.clone());
-                }
                 if !request.refresh {
-                    self.focus = Focus::List; // A reload does not move the focus.
+                    self.status = None;
                 }
+                self.show_list(&request, items);
+            }
+            // The saved copy stays on screen; say why it may be old.
+            Err(error) if request.refresh => {
+                self.set_status(format!("Showing the saved list (could not refresh: {error})"))
             }
             Err(error) => self.set_status(format!("Error: {error}")),
+        }
+    }
+
+    /// Puts a loaded (or cached) list on screen.
+    fn show_list(&mut self, request: &ListRequest, items: Vec<Track>) {
+        // Keep the cursor position when only refreshing the same list.
+        let keep = (self.view.source == request.source && !request.nested)
+            .then(|| self.view.state.selected())
+            .flatten()
+            .filter(|&index| index < items.len());
+        let title = match request.source {
+            ListSource::Search => format!("Search: {}", request.title),
+            _ => request.title.clone(),
+        };
+        let mut view = ListView::new(title, request.source.clone(), items);
+        if keep.is_some() {
+            view.state.select(keep);
+        }
+        if request.refresh {
+            self.view = view;
+        } else if request.nested {
+            self.history.push(std::mem::replace(&mut self.view, view));
+        } else {
+            self.history.clear();
+            self.view = view;
+        }
+        if request.source == ListSource::Search {
+            self.last_search = Some(self.view.clone());
+        }
+        if !request.refresh {
+            self.focus = Focus::List; // A reload does not move the focus.
         }
     }
 
@@ -702,7 +947,7 @@ impl App {
             subtitle: self.state.artist.clone(),
             duration: self.state.duration,
             catalog_id: self.state.catalog_id.clone(),
-            editable: false,
+            ..Track::default()
         })
     }
 
@@ -951,6 +1196,45 @@ impl App {
             nested: false,
             refresh: true,
         });
+    }
+}
+
+/// Cache key of the sidebar playlists.
+const PLAYLISTS_KEY: &str = "playlists";
+
+/// Cache key of a list (`None`: not cached, like the queue, which changes all the time).
+fn list_key(request: &ListRequest) -> Option<String> {
+    Some(match &request.source {
+        ListSource::Empty | ListSource::Queue => return None,
+        ListSource::Search => format!("search:{}", request.title.to_lowercase()),
+        ListSource::Recent => "recent".into(),
+        ListSource::Albums => "albums".into(),
+        ListSource::Artists => "artists".into(),
+        ListSource::ArtistAlbums { id } => format!("artist:{id}"),
+        ListSource::Container { kind, id } => format!("list:{kind}:{id}"),
+    })
+}
+
+/// Loads the items of one list from the player. `title` is the search term
+/// for searches. `0` limits mean "the default".
+async fn fetch_source(
+    player: &Remote,
+    source: &ListSource,
+    title: &str,
+    search_limit: u32,
+    queue_limit: u32,
+) -> anyhow::Result<Vec<Track>> {
+    match source {
+        ListSource::Queue => player.queue(if queue_limit == 0 { 500 } else { queue_limit }).await,
+        ListSource::Recent => player.recent_songs().await,
+        ListSource::Albums => player.library_albums().await,
+        ListSource::Artists => player.library_artists().await,
+        ListSource::ArtistAlbums { id } => player.artist_albums(id).await,
+        ListSource::Container { kind, id } => player.tracks_of(kind, id).await,
+        ListSource::Search => {
+            player.search(title, if search_limit == 0 { 20 } else { search_limit }).await
+        }
+        ListSource::Empty => Ok(Vec::new()),
     }
 }
 

@@ -2,17 +2,11 @@
 
 Apple Music in your terminal: play, pause, search, playlists, queue, big album art and synced lyrics.
 
-```
-┌ Library ───────────┐┌ Search: arijit (30) ─────────────┐┌ Lyrics ─────────────┐
-│ ⌕ Search           ││ ♪ Gehra Hua — Arijit Singh  4:12 ││    previous line    │
-│ ≡ Queue            ││ ♪ Tum Hi Ho — Arijit Singh  4:22 ││  ▸ current line ◂   │
-│ ☰ My Playlist      ││ ◉ Aashiqui 2 — Mithoon           ││    next line        │
-└────────────────────┘└──────────────────────────────────┘└─────────────────────┘
-┌ Now Playing ───────────────────────────────────────────────────────────────────┐
-│ ▶ Tum Hi Ho — Arijit Singh · Aashiqui 2              vol  80%  shuffle  repeat │
-│ 1:23 / 4:22 ━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────── │
-└────────────────────────────────────────────────────────────────────────────────┘
-```
+![riff playing a song: search results, album art and synced lyrics](docs/screenshots/playing.png)
+
+| Your library (opens instantly from the cache) | Keys (press `?`) |
+|---|---|
+| ![Albums list](docs/screenshots/albums.png) | ![Help popup with all keys](docs/screenshots/help.png) |
 
 ## Install
 
@@ -69,6 +63,13 @@ riff (TUI) ──Unix socket──▶ riff daemon ══pipe (DevTools Protocol)
   the token file 0600.
 - The browser dies with the daemon, even if the daemon crashes
   (`PR_SET_PDEATHSIG`), and a leftover one is cleaned up on the next start.
+- **Instant lists:** your library (Recently Played, Albums, Artists, the songs
+  of your first 20 playlists) is loaded in the background when riff opens and
+  every 15 minutes, and saved in `~/.cache/riff` (0700). A list opens from there
+  in milliseconds and is refreshed quietly. The lyrics and album art of the next
+  song are loaded ahead too. Limits: 100 lists, 500 lyrics, 200 pictures
+  (oldest go first). Deleting `~/.cache/riff` is always safe; `riff login`
+  clears it (it may be another account).
 - **Session refresh** (details in `src/token.rs`): Apple's web app is opened
   briefly at start-up when the web token expires within 7 days or the login
   cookie was last refreshed more than 3 days ago. A running (detached) player is
@@ -131,6 +132,7 @@ src/
 ├── main.rs     command line + TUI main loop (keys, events, redraw)
 ├── config.rs   paths, private folders (0700), lock files, browser list
 ├── settings.rs your config.toml: colors, keys, limits (with tests)  ← easy settings
+├── cache.rs    disk cache (~/.cache/riff): lists, lyrics, album art
 ├── daemon.rs   background process: socket server, state poller, MPRIS
 ├── ipc.rs      messages between TUI and daemon, one JSON per line (with tests)
 ├── client.rs   TUI side of the socket; starts the daemon when needed
@@ -183,7 +185,8 @@ Measured as PSS while playing:
 | light mode (now)             | ~550–570 MB |
 
 What is left is mostly Brave itself (~200 MB) and its audio/network/DRM helper
-processes. riff's own TUI uses a few MB.
+processes. riff itself is small: the TUI ~14 MB and the daemon ~10 MB RSS
+(with 438 albums and 350 artists loaded).
 
 ## Troubleshooting
 

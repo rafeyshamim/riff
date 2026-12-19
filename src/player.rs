@@ -67,17 +67,24 @@ pub struct PlayerState {
     pub artwork: String,
     /// Catalog id of the current song (for Like / add to playlist; "" if none).
     pub catalog_id: String,
+    /// Position of the current song in the queue (-1 = unknown).
+    pub queue_position: i64,
 }
 
 impl PlayerState {
     /// Album art URL for a square image of `size` pixels, if the song has one.
     pub fn artwork_url(&self, size: u32) -> Option<String> {
-        if self.artwork.is_empty() {
-            return None;
-        }
-        let size = size.to_string();
-        Some(self.artwork.replace("{w}", &size).replace("{h}", &size).replace("{f}", "jpg"))
+        sized_artwork(&self.artwork, size)
     }
+}
+
+/// Turns an Apple art URL template (`…/{w}x{h}bb.{f}`) into a real URL.
+pub fn sized_artwork(template: &str, size: u32) -> Option<String> {
+    if template.is_empty() {
+        return None;
+    }
+    let size = size.to_string();
+    Some(template.replace("{w}", &size).replace("{h}", &size).replace("{f}", "jpg"))
 }
 
 /// JavaScript: the catalog id of a song object (library songs carry it in
@@ -108,6 +115,10 @@ pub struct Track {
     pub catalog_id: String,
     /// Your playlist that riff may add songs to.
     pub editable: bool,
+    /// Album name (songs in the queue; used to look up lyrics ahead of time).
+    pub album: String,
+    /// Album art URL with `{w}`/`{h}` placeholders ("" when unknown).
+    pub artwork: String,
 }
 
 impl Track {
@@ -134,7 +145,7 @@ fn with_musickit(body: &str) -> String {
 
 /// JavaScript helpers available inside every [`with_musickit`] body:
 /// - `toTrack(x, kind)` turns an Apple Music API object into a [`Track`].
-/// - `fetchAll(path, params)` follows `next` links (up to 10 pages).
+/// - `fetchAll(path, params)` loads every page of a list (up to 5000 items).
 /// - `send(method, path, body)` calls the API with PUT / POST / DELETE.
 /// - `catalogOf(item)` see [`CATALOG_OF`].
 const HELPERS: &str = r#"
@@ -153,14 +164,32 @@ const HELPERS: &str = r#"
             editable: !!a.canEdit,
         };
     };
+    // Lists come in pages of 100. When Apple tells the total, the other pages
+    // are fetched 6 at a time (much faster than one after another). Otherwise
+    // the `next` links are followed. `limit` must be repeated: `next` links
+    // leave it out and would return only 25 items per page.
     const fetchAll = async (path, params) => {
-        const out = [];
-        let r = await m.api.music(path, params);
-        for (let page = 0; ; page++) {
-            const d = r.data || {};
-            out.push(...(d.data || []));
-            if (!d.next || page >= 9) break;
-            try { r = await m.api.music(d.next); } catch (e) { break; }
+        const MAX = 5000;
+        const page = (offset) => m.api.music(path, { ...params, limit: 100, offset });
+        const retry = async (offset) => { try { return await page(offset); } catch (e) { return await page(offset); } };
+        const first = await m.api.music(path, { ...params, limit: 100 });
+        const d = first.data || {};
+        const out = [...(d.data || [])];
+        const total = d.meta && typeof d.meta.total === 'number' ? Math.min(d.meta.total, MAX) : null;
+        if (total !== null) {
+            const offsets = [];
+            for (let o = out.length; o < total; o += 100) offsets.push(o);
+            for (let i = 0; i < offsets.length; i += 6) {
+                const pages = await Promise.all(offsets.slice(i, i + 6).map(retry));
+                for (const r of pages) out.push(...((r.data && r.data.data) || []));
+            }
+            return out;
+        }
+        let next = d.next;
+        while (next && out.length < MAX) {
+            const r = await m.api.music(next, { limit: 100 });
+            out.push(...((r.data && r.data.data) || []));
+            next = r.data && r.data.next;
         }
         return out;
     };
@@ -459,6 +488,7 @@ impl Player {
                         shuffle: m.shuffleMode === 1,
                         repeat: m.repeatMode || 0,
                         itemId: it ? String(it.id) : '',
+                        queuePosition: typeof m.nowPlayingItemIndex === 'number' ? m.nowPlayingItemIndex : -1,
                         catalogId: (() => {
                             const pp = (it && (it.playParams || a.playParams)) || {};
                             if (pp.catalogId) return String(pp.catalogId);
@@ -729,6 +759,8 @@ impl Player {
                      duration: (a.durationInMillis || it.playbackDuration || 0) / 1000,
                      catalog_id: catalogOf(it),
                      editable: false,
+                     album: a.albumName || it.albumName || '',
+                     artwork: (a.artwork && a.artwork.url) || it.artworkURL || '',
                  }};
              }});",
         ))
