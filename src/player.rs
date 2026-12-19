@@ -163,7 +163,8 @@ const READ_TOKEN_JS: &str = r#"(() => {
     // A JWT is header.payload.signature; the payload is base64url JSON with `exp`.
     const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     const padded = part + '='.repeat((4 - part.length % 4) % 4);
-    return { token, exp: JSON.parse(atob(padded)).exp || 0 };
+    const loggedIn = /(?:^|; )media-user-token=/.test(document.cookie);
+    return { token, exp: JSON.parse(atob(padded)).exp || 0, logged_in: loggedIn };
 })()"#;
 
 /// Loads MusicKit into the light page and signs in with your login cookie.
@@ -322,11 +323,14 @@ impl Player {
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
 
-        // Give the web app time to sign in and renew the login cookie.
-        let signed_in = "(() => { try { return MusicKit.getInstance().isAuthorized === true; } \
-                         catch (e) { return false; } })()";
-        wait_for(&cdp, signed_in, Duration::from_secs(10), "sign-in").await.ok();
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Give the web app time to sign in and renew the login cookie
+        // (only when there is a login; otherwise there is nothing to wait for).
+        if token.logged_in {
+            let signed_in = "(() => { try { return MusicKit.getInstance().isAuthorized === true; } \
+                             catch (e) { return false; } })()";
+            wait_for(&cdp, signed_in, Duration::from_secs(10), "sign-in").await.ok();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
 
         let token = WebToken { refreshed_at: token::now(), ..token };
         token::save(&token)?;

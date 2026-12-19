@@ -14,6 +14,10 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -151,6 +155,47 @@ fn common_args() -> Vec<String> {
     ]
 }
 
+/// The browser this riff process started: its process id and whether it exited.
+/// Used to stop a browser that is still starting (it does not answer CDP yet).
+struct Launched {
+    pid: u32,
+    exited: Arc<AtomicBool>,
+}
+
+static LAUNCHED: Mutex<Option<Launched>> = Mutex::new(None);
+
+/// `true` while the browser started by this riff process is still alive.
+fn launched_alive() -> bool {
+    LAUNCHED.lock().unwrap().as_ref().is_some_and(|l| !l.exited.load(Ordering::SeqCst))
+}
+
+/// Stops the browser this riff process started, if it is still running.
+/// Safe to call any time; does nothing for a browser started by another riff.
+pub fn kill_launched() {
+    if let Some(launched) = LAUNCHED.lock().unwrap().as_ref()
+        && !launched.exited.load(Ordering::SeqCst)
+    {
+        // SAFETY: plain syscall. The negative pid targets the browser's own process
+        // group (it was started with `process_group(0)`), so all its helper
+        // processes stop too. The reaper thread has not seen it exit, so the pid
+        // still belongs to our browser and cannot have been reused.
+        unsafe {
+            libc::kill(-(launched.pid as i32), libc::SIGTERM);
+        }
+    }
+}
+
+/// `true` when another browser process holds the profile (for example the
+/// `riff login` window). Chromium keeps a `SingletonLock` link "host-pid".
+fn profile_in_use() -> bool {
+    let Ok(target) = fs::read_link(config::profile_dir().join("SingletonLock")) else {
+        return false;
+    };
+    let target = target.to_string_lossy();
+    let pid = target.rsplit('-').next().and_then(|pid| pid.parse::<u32>().ok());
+    pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+}
+
 /// Starts the hidden player on `url` in the background. It keeps running after
 /// riff exits when you detach (`d`), and stops with `q` or `riff stop`.
 ///
@@ -176,7 +221,7 @@ pub fn launch_hidden(url: &str) -> Result<()> {
         "--disable-features=Translate,MediaRouter,OptimizationHints".into(),
         url.to_string(),
     ]);
-    Command::new(&browser)
+    let mut child = Command::new(&browser)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -185,6 +230,15 @@ pub fn launch_hidden(url: &str) -> Result<()> {
         .process_group(0)
         .spawn()
         .with_context(|| format!("could not start {}", browser.display()))?;
+
+    // A finished child stays a "zombie" until someone waits for it. This small
+    // thread waits, and records the exit for `kill_launched`.
+    let exited = Arc::new(AtomicBool::new(false));
+    *LAUNCHED.lock().unwrap() = Some(Launched { pid: child.id(), exited: exited.clone() });
+    std::thread::Builder::new().name("riff-browser-reaper".into()).spawn(move || {
+        let _ = child.wait();
+        exited.store(true, Ordering::SeqCst);
+    })?;
     Ok(())
 }
 
@@ -233,15 +287,26 @@ pub async fn ensure_running(http: &reqwest::Client, url: &str) -> Result<()> {
     if is_running(http).await {
         return Ok(());
     }
-    prepare_profile()?;
-    launch_hidden(url)?;
+    // A browser we started earlier may still be starting: wait for it instead
+    // of starting a second one.
+    if !launched_alive() {
+        if profile_in_use() {
+            bail!("riff's browser profile is in use: close the `riff login` window first");
+        }
+        prepare_profile()?;
+        launch_hidden(url)?;
+    }
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(20) {
         if is_running(http).await {
             return Ok(());
         }
+        if !launched_alive() {
+            bail!("the player browser exited right after starting");
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    kill_launched(); // Do not leave a half-started browser behind.
     bail!("the player browser did not start within 20 seconds")
 }
 

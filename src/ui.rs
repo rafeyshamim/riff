@@ -29,7 +29,7 @@ use ratatui::{
 use ratatui_image::{FilterType, Resize, StatefulImage};
 
 use crate::{
-    app::{App, Focus},
+    app::{App, Focus, ListSource},
     player::Track,
 };
 
@@ -127,9 +127,20 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     let title = format!("{} ({})", app.view.title, app.view.items.len());
-    let playing_id = app.state.item_id.clone();
+    // Library songs (queue, your playlists) can have other ids than the playing
+    // song, so those lists also match by title + artist. Search results do not
+    // (several versions of one song would all get the marker).
+    let match_by_name = matches!(app.view.source, ListSource::Queue | ListSource::Container { .. });
+    let state = &app.state;
+    let is_playing = |track: &Track| {
+        (!state.item_id.is_empty() && track.id == state.item_id)
+            || (match_by_name
+                && !state.title.is_empty()
+                && track.title == state.title
+                && track.subtitle == state.artist)
+    };
     let items: Vec<ListItem> =
-        app.view.items.iter().map(|track| list_row(track, &playing_id)).collect();
+        app.view.items.iter().map(|track| list_row(track, is_playing(track))).collect();
     let list = List::new(items)
         .block(panel(&title, app.focus == Focus::List))
         .highlight_style(highlight());
@@ -137,8 +148,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 /// One row: `♪ Title — Artist  3:45`. The playing song gets `▶` in accent.
-fn list_row<'a>(track: &'a Track, playing_id: &str) -> ListItem<'a> {
-    let playing = !playing_id.is_empty() && track.id == playing_id;
+fn list_row(track: &Track, playing: bool) -> ListItem<'_> {
     let mut spans = vec![
         if playing {
             Span::styled("▶ ", Style::new().fg(ACCENT))

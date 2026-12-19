@@ -11,7 +11,8 @@
 //! ```text
 //!                         token left        last refresh     player running?
 //! must refresh (now)      < 1 day           any              any
-//! refresh due (at start)  < 7 days    OR    > 3 days ago     only when NOT running
+//! refresh due (at start)  < 7 days    OR    > 3 days ago*    only when NOT running
+//!                                           * only if you are signed in
 //! ```
 //!
 //! A refresh restarts the hidden browser, so it never happens while a
@@ -44,6 +45,14 @@ pub struct WebToken {
     /// Missing in files from older riff versions, which counts as "long ago".
     #[serde(default)]
     pub refreshed_at: u64,
+    /// You were signed in at the last refresh. Without a login there is no
+    /// cookie to keep fresh, so the 3-day session refresh is skipped.
+    #[serde(default = "default_true")]
+    pub logged_in: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn now() -> u64 {
@@ -58,7 +67,8 @@ impl WebToken {
 
     /// Should be renewed (or the session refreshed) at the next cold start.
     pub fn refresh_due(&self) -> bool {
-        self.exp <= now() + RENEW_SOON || now().saturating_sub(self.refreshed_at) > SESSION_MAX_AGE
+        self.exp <= now() + RENEW_SOON
+            || (self.logged_in && now().saturating_sub(self.refreshed_at) > SESSION_MAX_AGE)
     }
 }
 
@@ -84,7 +94,12 @@ mod tests {
     use super::*;
 
     fn token(exp_in: u64, refreshed_ago: u64) -> WebToken {
-        WebToken { token: "x".into(), exp: now() + exp_in, refreshed_at: now() - refreshed_ago }
+        WebToken {
+            token: "x".into(),
+            exp: now() + exp_in,
+            refreshed_at: now() - refreshed_ago,
+            logged_in: true,
+        }
     }
 
     #[test]
@@ -94,5 +109,7 @@ mod tests {
         assert!(token(30 * DAY, 4 * DAY).refresh_due()); // login cookie old
         assert!(token(5 * DAY, 0).is_usable());
         assert!(!token(DAY / 2, 0).is_usable()); // expires within a day
+        let signed_out = WebToken { logged_in: false, ..token(30 * DAY, 4 * DAY) };
+        assert!(!signed_out.refresh_due()); // no login cookie to refresh
     }
 }

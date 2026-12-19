@@ -54,6 +54,9 @@ Inside riff press ? for all keys.
 
 /// How often the player state is read from the browser.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Waiting time after a failed state read: starts here and doubles up to the max.
+const ERROR_RETRY_MIN: Duration = Duration::from_secs(2);
+const ERROR_RETRY_MAX: Duration = Duration::from_secs(10);
 /// How often the screen redraws (smooth progress bar and lyrics).
 const REDRAW_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -113,6 +116,10 @@ async fn login() -> Result<()> {
     println!("2. Play any song for a second to check that sound works.");
     println!("3. Close the window. Then run `riff`.");
     tokio::task::spawn_blocking(browser::run_login).await??;
+    // Signing in refreshed the session; the next start uses light mode directly.
+    if let Some(saved) = token::load() {
+        token::save(&token::WebToken { refreshed_at: token::now(), logged_in: true, ..saved })?;
+    }
     println!("Login window closed. Start the player with `riff`.");
     Ok(())
 }
@@ -126,17 +133,22 @@ async fn run_tui() -> Result<()> {
 
     // Background task: read the player state twice per second.
     // The first call also starts the hidden browser if it is not running.
+    // After an error it waits longer each time (2 s, 4 s, 8 s, 10 s max), so a
+    // broken browser is not restarted twice per second.
     let poller = {
         let (player, events_tx) = (player.clone(), events_tx.clone());
         tokio::spawn(async move {
-            let mut ticks = tokio::time::interval(POLL_INTERVAL);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut delay = POLL_INTERVAL;
             loop {
-                ticks.tick().await;
                 let state = player.state().await.map_err(|e| format!("{e:#}"));
+                delay = match state {
+                    Ok(_) => POLL_INTERVAL,
+                    Err(_) => (delay * 2).clamp(ERROR_RETRY_MIN, ERROR_RETRY_MAX),
+                };
                 if events_tx.send(AppEvent::State(state)).is_err() {
                     break;
                 }
+                tokio::time::sleep(delay).await;
             }
         })
     };
@@ -172,10 +184,20 @@ async fn run_tui() -> Result<()> {
     ratatui::restore();
     poller.abort();
 
-    match result? {
+    let quit = match result {
+        Ok(quit) => quit,
+        Err(error) => {
+            browser::kill_launched();
+            return Err(error);
+        }
+    };
+    match quit {
         Quit::Stop => {
             println!("Stopping the player…");
-            browser::close(&http).await?;
+            let closed = browser::close(&http).await;
+            // Also stops a browser that was still starting (not answering yet).
+            browser::kill_launched();
+            closed?;
         }
         Quit::Detach => {
             println!("riff closed; the music keeps playing.");

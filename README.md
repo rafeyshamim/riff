@@ -134,4 +134,5 @@ processes. riff's own TUI uses a few MB.
 - **No sound**: run `riff login`, play a song in the window; if Brave asks to enable
   Widevine, allow it.
 - **Not signed in even after the automatic refresh**: run `riff login` again.
+- **"browser profile is in use"**: the `riff login` window is still open; close it.
 - **Debug**: `riff status`, `riff eval "location.href"`.
