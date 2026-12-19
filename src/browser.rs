@@ -218,7 +218,10 @@ pub fn launch_hidden(url: &str) -> Result<()> {
         "--disable-sync".into(),
         "--disable-gpu".into(),
         "--renderer-process-limit=1".into(),
-        "--disable-features=Translate,MediaRouter,OptimizationHints".into(),
+        // HardwareMediaKeyHandling: no second "brave" media player next to riff's
+        // own (riff already offers MPRIS, see mpris.rs).
+        "--disable-features=Translate,MediaRouter,OptimizationHints,HardwareMediaKeyHandling"
+            .into(),
         url.to_string(),
     ]);
     let mut child = Command::new(&browser)

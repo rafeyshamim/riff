@@ -65,6 +65,8 @@ pub struct PlayerState {
     /// Album art URL with `{w}`/`{h}` size placeholders ("" when unknown).
     /// Use [`PlayerState::artwork_url`] to get a real URL.
     pub artwork: String,
+    /// Catalog id of the current song (for Like / add to playlist; "" if none).
+    pub catalog_id: String,
 }
 
 impl PlayerState {
@@ -77,6 +79,17 @@ impl PlayerState {
         Some(self.artwork.replace("{w}", &size).replace("{h}", &size).replace("{f}", "jpg"))
     }
 }
+
+/// JavaScript: the catalog id of a song object (library songs carry it in
+/// `playParams.catalogId`; catalog songs use their plain numeric id).
+const CATALOG_OF: &str = r#"
+    const catalogOf = (x) => {
+        if (!x) return '';
+        const pp = x.playParams || (x.attributes && x.attributes.playParams) || {};
+        if (pp.catalogId) return String(pp.catalogId);
+        return /^\d+$/.test(String(x.id)) ? String(x.id) : '';
+    };
+"#;
 
 /// One row in a list: a song, album or playlist.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -91,6 +104,17 @@ pub struct Track {
     pub subtitle: String,
     /// Length in seconds (0 for albums and playlists).
     pub duration: f64,
+    /// Catalog id of a song ("" for albums, playlists and uploaded songs).
+    pub catalog_id: String,
+    /// Your playlist that riff may add songs to.
+    pub editable: bool,
+}
+
+impl Track {
+    /// A song (something you can Like or add to a playlist).
+    pub fn is_song(&self) -> bool {
+        matches!(self.kind.as_str(), "songs" | "track" | "queue")
+    }
 }
 
 // ─── JavaScript helpers ──────────────────────────────────────────────────────
@@ -101,6 +125,7 @@ fn with_musickit(body: &str) -> String {
         "(async () => {{
             const m = window.MusicKit && MusicKit.getInstance && MusicKit.getInstance();
             if (!m) throw new Error('Apple Music is still loading');
+            {CATALOG_OF}
             {HELPERS}
             {body}
         }})()"
@@ -110,7 +135,12 @@ fn with_musickit(body: &str) -> String {
 /// JavaScript helpers available inside every [`with_musickit`] body:
 /// - `toTrack(x, kind)` turns an Apple Music API object into a [`Track`].
 /// - `fetchAll(path, params)` follows `next` links (up to 10 pages).
+/// - `send(method, path, body)` calls the API with PUT / POST / DELETE.
+/// - `catalogOf(item)` see [`CATALOG_OF`].
 const HELPERS: &str = r#"
+    const send = (method, path, body) => m.api.music(path, {}, {
+        fetchOptions: body === undefined ? { method } : { method, body: JSON.stringify(body) },
+    });
     const toTrack = (x, kind) => {
         const a = x.attributes || {};
         return {
@@ -119,6 +149,8 @@ const HELPERS: &str = r#"
             title: a.name || '',
             subtitle: a.artistName || a.curatorName || '',
             duration: (a.durationInMillis || 0) / 1000,
+            catalog_id: catalogOf(x),
+            editable: !!a.canEdit,
         };
     };
     const fetchAll = async (path, params) => {
@@ -148,6 +180,7 @@ fn container_info(kind: &str, id: &str) -> Option<(&'static str, String)> {
             Some(("playlist", format!("/v1/catalog/{{{{storefrontId}}}}/playlists/{id}/tracks")))
         }
         "library-playlists" => Some(("playlist", format!("/v1/me/library/playlists/{id}/tracks"))),
+        "library-albums" => Some(("album", format!("/v1/me/library/albums/{id}/tracks"))),
         _ => None,
     }
 }
@@ -397,6 +430,11 @@ impl Player {
                         shuffle: m.shuffleMode === 1,
                         repeat: m.repeatMode || 0,
                         itemId: it ? String(it.id) : '',
+                        catalogId: (() => {
+                            const pp = (it && (it.playParams || a.playParams)) || {};
+                            if (pp.catalogId) return String(pp.catalogId);
+                            return it && /^\d+$/.test(String(it.id)) ? String(it.id) : '';
+                        })(),
                         hasLogin: /(?:^|; )media-user-token=/.test(document.cookie),
                         artwork: (a.artwork && a.artwork.url) || (it && it.artworkURL) || '',
                     };
@@ -446,6 +484,20 @@ impl Player {
         self.exec("m.shuffleMode = m.shuffleMode === 1 ? 0 : 1;").await
     }
 
+    /// Jumps to `seconds` from the start of the song.
+    pub async fn seek_to(&self, seconds: f64) -> Result<()> {
+        self.exec(&format!("await m.seekToTime({});", seconds.max(0.0))).await
+    }
+
+    pub async fn set_shuffle(&self, on: bool) -> Result<()> {
+        self.exec(&format!("m.shuffleMode = {};", u8::from(on))).await
+    }
+
+    /// 0 = off, 1 = repeat one, 2 = repeat all.
+    pub async fn set_repeat(&self, mode: u8) -> Result<()> {
+        self.exec(&format!("m.repeatMode = {};", mode.min(2))).await
+    }
+
     /// Cycles repeat: off → all → one → off.
     pub async fn cycle_repeat(&self) -> Result<()> {
         self.exec("m.repeatMode = ({ 0: 2, 2: 1, 1: 0 })[m.repeatMode || 0];").await
@@ -472,6 +524,16 @@ impl Player {
             "await m.setQueue({{ {key}: {}, startWith: {start}, startPlaying: true }});
              if (!m.isPlaying) await m.play();",
             js(id)
+        ))
+        .await
+    }
+
+    /// Plays a list of songs (by id), starting at number `start`.
+    pub async fn play_songs(&self, ids: &[String], start: usize) -> Result<()> {
+        self.exec(&format!(
+            "await m.setQueue({{ songs: {}, startWith: {start}, startPlaying: true }});
+             if (!m.isPlaying) await m.play();",
+            js(ids)
         ))
         .await
     }
@@ -509,6 +571,100 @@ impl Player {
         .await
     }
 
+    /// Albums in your library.
+    pub async fn library_albums(&self) -> Result<Vec<Track>> {
+        self.run(
+            "const items = await fetchAll('/v1/me/library/albums', { limit: 100 });
+             return items.map(x => toTrack(x, 'library-albums'));",
+        )
+        .await
+    }
+
+    /// Artists in your library.
+    pub async fn library_artists(&self) -> Result<Vec<Track>> {
+        self.run(
+            "const items = await fetchAll('/v1/me/library/artists', { limit: 100 });
+             return items.map(x => toTrack(x, 'library-artists'));",
+        )
+        .await
+    }
+
+    /// Your library albums by one library artist.
+    pub async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let path = format!("/v1/me/library/artists/{artist_id}/albums");
+        self.run(&format!(
+            "const items = await fetchAll({}, {{ limit: 100 }});
+             return items.map(x => toTrack(x, 'library-albums'));",
+            js(&path)
+        ))
+        .await
+    }
+
+    /// Songs you played recently (up to 50; Apple may return fewer).
+    pub async fn recent_songs(&self) -> Result<Vec<Track>> {
+        self.run(
+            "const out = [];
+             for (const offset of [0, 30]) {
+                 const r = await m.api.music('/v1/me/recent/played/tracks', { limit: 30, offset });
+                 const d = (r.data && r.data.data) || [];
+                 out.push(...d);
+                 if (d.length < 30) break;
+             }
+             return out.slice(0, 50).map(x => toTrack(x, 'songs'));",
+        )
+        .await
+    }
+
+    // ── Your library: Like, add to playlist ──────────────────────────────────
+
+    /// `true` when the song (catalog id) is marked as a favorite (Like).
+    pub async fn is_liked(&self, catalog_id: &str) -> Result<bool> {
+        let path = format!("/v1/me/ratings/songs/{catalog_id}");
+        self.run(&format!(
+            "try {{
+                 const r = await m.api.music({});
+                 const d = (r.data && r.data.data) || [];
+                 return !!(d[0] && d[0].attributes && d[0].attributes.value === 1);
+             }} catch (e) {{
+                 if (e && e.errorCode === 'NOT_FOUND') return false; // never rated
+                 throw e;
+             }}",
+            js(&path)
+        ))
+        .await
+    }
+
+    /// Likes (favorite, it also lands in "Favourite Songs") or un-likes a song.
+    pub async fn set_liked(&self, catalog_id: &str, liked: bool) -> Result<()> {
+        let path = format!("/v1/me/ratings/songs/{catalog_id}");
+        let call = if liked {
+            format!("send('PUT', {}, {{ type: 'rating', attributes: {{ value: 1 }} }})", js(&path))
+        } else {
+            format!("send('DELETE', {})", js(&path))
+        };
+        self.exec(&format!("await {call};")).await
+    }
+
+    /// Adds a song to one of your playlists (`playlist_id` like `p.xxxx`).
+    pub async fn add_to_playlist(&self, playlist_id: &str, song: &Track) -> Result<()> {
+        // Catalog songs go by catalog id; uploaded songs only have a library id.
+        let (id, kind) = if !song.catalog_id.is_empty() {
+            (song.catalog_id.as_str(), "songs")
+        } else if song.id.starts_with("i.") {
+            (song.id.as_str(), "library-songs")
+        } else {
+            bail!("this song cannot be added to a playlist");
+        };
+        let path = format!("/v1/me/library/playlists/{playlist_id}/tracks");
+        self.exec(&format!(
+            "await send('POST', {}, {{ data: [{{ id: {}, type: {} }}] }});",
+            js(&path),
+            js(id),
+            js(kind)
+        ))
+        .await
+    }
+
     /// Songs inside an album or playlist (`kind` as in [`Track::kind`]).
     pub async fn tracks_of(&self, kind: &str, id: &str) -> Result<Vec<Track>> {
         let Some((_, path)) = container_info(kind, id) else {
@@ -540,6 +696,8 @@ impl Player {
                      title: a.name || it.title || '',
                      subtitle: a.artistName || it.artistName || '',
                      duration: (a.durationInMillis || it.playbackDuration || 0) / 1000,
+                     catalog_id: catalogOf(it),
+                     editable: false,
                  };
              });",
         )

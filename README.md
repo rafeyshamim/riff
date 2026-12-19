@@ -52,6 +52,12 @@ riff stop     # stop music that keeps playing after `d`
 riff status   # print what is playing
 ```
 
+The sidebar has Search, Queue, Recently Played, Albums, Artists and your
+playlists. Media keys, `playerctl` and bars (MPRIS) can play/pause, skip,
+seek, drag the position slider, and set volume, shuffle and repeat.
+Lyrics in Latin letters (Hinglish) are preferred over Devanagari/Urdu script,
+which terminals cannot draw properly.
+
 ### Keys (press `?` inside riff)
 
 | key            | action                             |
@@ -67,6 +73,10 @@ riff status   # print what is playing
 | `h` / `Esc`    | back                               |
 | `Tab`          | switch panel                       |
 | `u`            | refresh                            |
+| `L`            | like / unlike (selected or playing)|
+| `a`            | add song to one of your playlists  |
+| `J` / `K`      | scroll lyrics                      |
+| `[` / `]`      | lyrics timing -/+ 0.5 s            |
 | `q`            | quit and stop music                |
 | `d`            | quit, keep music playing (detach)  |
 

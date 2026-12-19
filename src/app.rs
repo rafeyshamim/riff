@@ -11,7 +11,11 @@
 //! Slow work (searching, loading playlists, lyrics) never blocks the screen:
 //! it runs in a background task and reports back with an [`AppEvent`].
 
-use std::{future::Future, sync::Arc, time::Instant};
+use std::{
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use image::DynamicImage;
@@ -35,10 +39,20 @@ const SEEK_STEP: f64 = 10.0;
 /// Album art is downloaded at this size (pixels). Bigger = sharper, more data.
 const ARTWORK_SIZE: u32 = 600;
 
-/// Fixed sidebar entries before your playlists start.
+/// Lyrics: `[` / `]` move the timing by this much (seconds).
+const LYRICS_OFFSET_STEP: f64 = 0.5;
+/// After J/K scrolling synced lyrics, follow the song again after this long.
+const LYRICS_SCROLL_HOLD: Duration = Duration::from_secs(5);
+
+/// Fixed sidebar entries before your playlists start (see `SIDEBAR_NAMES`).
 const SIDEBAR_SEARCH: usize = 0;
 const SIDEBAR_QUEUE: usize = 1;
-const SIDEBAR_FIXED: usize = 2;
+const SIDEBAR_RECENT: usize = 2;
+const SIDEBAR_ALBUMS: usize = 3;
+const SIDEBAR_ARTISTS: usize = 4;
+const SIDEBAR_FIXED: usize = 5;
+const SIDEBAR_NAMES: [&str; SIDEBAR_FIXED] =
+    ["Search", "Queue", "Recently Played", "Albums", "Artists"];
 
 /// Messages from background tasks to the app.
 pub enum AppEvent {
@@ -56,6 +70,10 @@ pub enum AppEvent {
     Status(String),
     /// A command from media keys or the bar.
     Mpris(MprisCmd),
+    /// Whether the song `catalog_id` is liked (`None` = could not check).
+    Liked { catalog_id: String, liked: Option<bool> },
+    /// Reload the middle list if it still shows this source.
+    Reload(ListSource),
 }
 
 /// Where the items of the middle list come from.
@@ -64,6 +82,14 @@ pub enum ListSource {
     Empty,
     Search,
     Queue,
+    /// Songs you played lately; Enter plays them from the selected one.
+    Recent,
+    /// Your library albums / artists, and the albums of one library artist.
+    Albums,
+    Artists,
+    ArtistAlbums {
+        id: String,
+    },
     /// An album or playlist; Enter plays it starting at the selected song.
     Container {
         kind: String,
@@ -78,6 +104,8 @@ pub struct ListRequest {
     pub source: ListSource,
     /// `true` opens it "inside" the current list (h/Backspace goes back).
     pub nested: bool,
+    /// Reloads the list on screen: keeps the cursor and the way back.
+    pub refresh: bool,
 }
 
 /// The middle list.
@@ -104,6 +132,14 @@ impl ListView {
 pub enum Focus {
     Sidebar,
     List,
+}
+
+/// The "add to playlist" popup (`a`).
+pub struct PlaylistPicker {
+    pub song: Track,
+    /// Your playlists that can take songs.
+    pub playlists: Vec<Track>,
+    pub state: ListState,
 }
 
 /// How riff was closed.
@@ -148,6 +184,18 @@ pub struct App {
     /// Song id the lyrics belong to (or are being loaded for).
     lyrics_item: String,
     pub lyrics_loading: bool,
+    /// J/K: lines scrolled away from the current line, and when.
+    lyrics_scroll: isize,
+    lyrics_scroll_at: Instant,
+    /// `[` / `]`: seconds added to the song position when picking the line.
+    pub lyrics_offset: f64,
+
+    /// Is the playing song liked? (`None` = unknown / not checked yet.)
+    pub liked: Option<bool>,
+    /// Catalog id `liked` belongs to.
+    liked_id: String,
+    /// `Some` while the "add to playlist" popup is open.
+    pub picker_popup: Option<PlaylistPicker>,
 
     /// Draws images in the terminal (kitty, sixel, … or colored blocks).
     picker: Picker,
@@ -192,6 +240,12 @@ impl App {
             lyrics: None,
             lyrics_item: String::new(),
             lyrics_loading: false,
+            lyrics_scroll: 0,
+            lyrics_scroll_at: Instant::now(),
+            lyrics_offset: 0.0,
+            liked: None,
+            liked_id: String::new(),
+            picker_popup: None,
             picker,
             artwork: None,
             artwork_url: String::new(),
@@ -224,9 +278,20 @@ impl App {
         self.status = Some((text.into(), Instant::now()));
     }
 
+    /// Lines the lyrics are scrolled by J/K (0 = follow the song).
+    /// Synced lyrics follow the song again a few seconds after the last key.
+    pub fn lyrics_scroll(&self) -> isize {
+        let synced = self.lyrics.as_ref().is_some_and(|l| l.synced);
+        if synced && self.lyrics_scroll_at.elapsed() > LYRICS_SCROLL_HOLD {
+            0
+        } else {
+            self.lyrics_scroll
+        }
+    }
+
     /// Names shown in the sidebar, in order.
     pub fn sidebar_entries(&self) -> Vec<String> {
-        let mut entries = vec!["Search".to_string(), "Queue".to_string()];
+        let mut entries: Vec<String> = SIDEBAR_NAMES.iter().map(|name| name.to_string()).collect();
         entries.extend(self.playlists.iter().map(|p| p.title.clone()));
         entries
     }
@@ -255,6 +320,10 @@ impl App {
         tokio::spawn(async move {
             let result = match &request.source {
                 ListSource::Queue => player.queue().await,
+                ListSource::Recent => player.recent_songs().await,
+                ListSource::Albums => player.library_albums().await,
+                ListSource::Artists => player.library_artists().await,
+                ListSource::ArtistAlbums { id } => player.artist_albums(id).await,
                 ListSource::Container { kind, id } => player.tracks_of(kind, id).await,
                 ListSource::Search => player.search(&request.title).await,
                 ListSource::Empty => Ok(Vec::new()),
@@ -278,6 +347,8 @@ impl App {
         self.lyrics_item = self.state.item_id.clone();
         self.lyrics = None;
         self.lyrics_loading = true;
+        self.lyrics_scroll = 0;
+        self.lyrics_offset = 0.0;
         let (http, events, state) = (self.http.clone(), self.events.clone(), self.state.clone());
         tokio::spawn(async move {
             let lyrics =
@@ -286,6 +357,21 @@ impl App {
                     .ok()
                     .flatten();
             let _ = events.send(AppEvent::Lyrics { item_id: state.item_id, lyrics });
+        });
+    }
+
+    /// Checks in the background whether the playing song is liked.
+    fn load_liked(&mut self) {
+        self.liked_id = self.state.catalog_id.clone();
+        self.liked = None;
+        if self.liked_id.is_empty() {
+            return;
+        }
+        let (player, events, catalog_id) =
+            (self.player.clone(), self.events.clone(), self.liked_id.clone());
+        tokio::spawn(async move {
+            let liked = player.is_liked(&catalog_id).await.ok();
+            let _ = events.send(AppEvent::Liked { catalog_id, liked });
         });
     }
 
@@ -346,12 +432,36 @@ impl App {
                 }
             }
             AppEvent::Status(text) => self.set_status(text),
+            AppEvent::Reload(source) => {
+                if self.view.source == source && self.pending.is_none() {
+                    self.reload_view();
+                }
+            }
+            AppEvent::Liked { catalog_id, liked } => {
+                if catalog_id == self.liked_id {
+                    self.liked = liked;
+                }
+            }
             AppEvent::Mpris(cmd) => match cmd {
                 MprisCmd::PlayPause => self.command(|p| async move { p.toggle_play().await }),
                 MprisCmd::Play => self.command(|p| async move { p.play().await }),
                 MprisCmd::Pause => self.command(|p| async move { p.pause().await }),
                 MprisCmd::Next => self.command(|p| async move { p.next().await }),
                 MprisCmd::Previous => self.command(|p| async move { p.previous().await }),
+                MprisCmd::Seek(by) => self.command(move |p| async move { p.seek_by(by).await }),
+                MprisCmd::SetPosition(at) => {
+                    self.command(move |p| async move { p.seek_to(at).await })
+                }
+                MprisCmd::SetVolume(volume) => {
+                    self.state.volume = volume;
+                    self.command(move |p| async move { p.set_volume(volume).await })
+                }
+                MprisCmd::SetShuffle(on) => {
+                    self.command(move |p| async move { p.set_shuffle(on).await })
+                }
+                MprisCmd::SetRepeat(mode) => {
+                    self.command(move |p| async move { p.set_repeat(mode).await })
+                }
             },
         }
     }
@@ -373,6 +483,9 @@ impl App {
         {
             self.load_lyrics();
         }
+        if self.state.authorized && self.state.catalog_id != self.liked_id {
+            self.load_liked();
+        }
         match self.state.artwork_url(ARTWORK_SIZE) {
             Some(url) if url != self.artwork_url => self.load_artwork(url),
             None if song_changed => {
@@ -386,6 +499,7 @@ impl App {
                 title: "Queue".into(),
                 source: ListSource::Queue,
                 nested: false,
+                refresh: true,
             });
         }
         self.mpris.send_replace(self.state.clone());
@@ -396,6 +510,9 @@ impl App {
             return; // An older request; the user already asked for something else.
         }
         self.pending = None;
+        if request.refresh && self.view.source != request.source {
+            return; // The user went to another list while it was reloading.
+        }
         match result {
             Ok(items) => {
                 self.status = None;
@@ -412,7 +529,9 @@ impl App {
                 if keep.is_some() {
                     view.state.select(keep);
                 }
-                if request.nested {
+                if request.refresh {
+                    self.view = view;
+                } else if request.nested {
                     self.history.push(std::mem::replace(&mut self.view, view));
                 } else {
                     self.history.clear();
@@ -421,7 +540,9 @@ impl App {
                 if request.source == ListSource::Search {
                     self.last_search = Some(self.view.clone());
                 }
-                self.focus = Focus::List;
+                if !request.refresh {
+                    self.focus = Focus::List; // A reload does not move the focus.
+                }
             }
             Err(error) => self.set_status(format!("Error: {error}")),
         }
@@ -445,6 +566,10 @@ impl App {
             self.show_help = false; // Any key closes the help window.
             return;
         }
+        if self.picker_popup.is_some() {
+            self.on_picker_key(key);
+            return;
+        }
 
         match key.code {
             KeyCode::Char('q') => self.quit = Some(Quit::Stop),
@@ -461,6 +586,16 @@ impl App {
             KeyCode::Char('-') => self.change_volume(-VOLUME_STEP),
             KeyCode::Char('s') => self.command(|p| async move { p.toggle_shuffle().await }),
             KeyCode::Char('r') => self.command(|p| async move { p.cycle_repeat().await }),
+
+            // Your library
+            KeyCode::Char('L') => self.toggle_like(),
+            KeyCode::Char('a') => self.open_picker(),
+
+            // Lyrics
+            KeyCode::Char('J') => self.scroll_lyrics(1),
+            KeyCode::Char('K') => self.scroll_lyrics(-1),
+            KeyCode::Char(']') => self.lyrics_offset += LYRICS_OFFSET_STEP,
+            KeyCode::Char('[') => self.lyrics_offset -= LYRICS_OFFSET_STEP,
 
             // Navigation
             KeyCode::Char('/') => self.input = Some(String::new()),
@@ -495,6 +630,7 @@ impl App {
                         title: term,
                         source: ListSource::Search,
                         nested: false,
+                        refresh: false,
                     });
                 }
             }
@@ -504,6 +640,132 @@ impl App {
             KeyCode::Char(c) => input.push(c),
             _ => {}
         }
+    }
+
+    /// The song `L` / `a` act on: the selected song in the list, or else the
+    /// playing song.
+    fn target_song(&self) -> Option<Track> {
+        if self.focus == Focus::List
+            && let Some(track) = self.view.state.selected().and_then(|i| self.view.items.get(i))
+            && track.is_song()
+        {
+            return Some(track.clone());
+        }
+        (!self.state.title.is_empty()).then(|| Track {
+            id: self.state.item_id.clone(),
+            kind: "songs".into(),
+            title: self.state.title.clone(),
+            subtitle: self.state.artist.clone(),
+            duration: self.state.duration,
+            catalog_id: self.state.catalog_id.clone(),
+            editable: false,
+        })
+    }
+
+    /// `L`: like / un-like a song (Apple's "favorite").
+    fn toggle_like(&mut self) {
+        let Some(song) = self.target_song() else {
+            self.set_status("Nothing to like");
+            return;
+        };
+        if song.catalog_id.is_empty() {
+            self.set_status("This song is not in the Apple Music catalog; it cannot be liked");
+            return;
+        }
+        let is_current = song.catalog_id == self.state.catalog_id;
+        if is_current && self.liked.is_none() {
+            self.set_status("Still checking if this song is liked…");
+            return;
+        }
+        let known = is_current.then_some(self.liked).flatten();
+        if is_current {
+            self.liked = known.map(|liked| !liked); // Show it at once.
+        }
+        let events = self.events.clone();
+        self.command(move |p| async move {
+            let liked = match known {
+                Some(liked) => liked,
+                None => p.is_liked(&song.catalog_id).await?,
+            };
+            p.set_liked(&song.catalog_id, !liked).await?;
+            let text = if liked { "Removed like:" } else { "♥ Liked:" };
+            let _ = events.send(AppEvent::Status(format!("{text} {}", song.title)));
+            let _ = events
+                .send(AppEvent::Liked { catalog_id: song.catalog_id.clone(), liked: Some(!liked) });
+            Ok(())
+        });
+    }
+
+    /// `a`: open the "add to playlist" popup.
+    fn open_picker(&mut self) {
+        let Some(song) = self.target_song() else {
+            self.set_status("Select or play a song first");
+            return;
+        };
+        let playlists: Vec<Track> = self.playlists.iter().filter(|p| p.editable).cloned().collect();
+        if playlists.is_empty() {
+            self.set_status("No playlist you can add songs to (or playlists still loading)");
+            return;
+        }
+        let mut state = ListState::default();
+        state.select(Some(0));
+        self.picker_popup = Some(PlaylistPicker { song, playlists, state });
+    }
+
+    /// Keys while the "add to playlist" popup is open.
+    fn on_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = self.picker_popup.as_mut() else { return };
+        let len = picker.playlists.len() as isize;
+        let current = picker.state.selected().unwrap_or(0) as isize;
+        let step = match key.code {
+            KeyCode::Char('j') | KeyCode::Down => 1,
+            KeyCode::Char('k') | KeyCode::Up => -1,
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let Some(picker) = self.picker_popup.take() else { return };
+                let Some(playlist) = picker.playlists.get(current as usize).cloned() else {
+                    return;
+                };
+                self.add_to_playlist(picker.song, playlist);
+                return;
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') => {
+                self.picker_popup = None;
+                return;
+            }
+            _ => return,
+        };
+        picker.state.select(Some((current + step).clamp(0, len - 1) as usize));
+    }
+
+    fn add_to_playlist(&mut self, song: Track, playlist: Track) {
+        self.set_status(format!("Adding {} to {}…", song.title, playlist.title));
+        // Reload the playlist if it is the list on screen.
+        let showing = self.view.source
+            == ListSource::Container { kind: playlist.kind.clone(), id: playlist.id.clone() };
+        let events = self.events.clone();
+        self.command(move |p| async move {
+            p.add_to_playlist(&playlist.id, &song).await?;
+            let _ = events
+                .send(AppEvent::Status(format!("Added {} to {}", song.title, playlist.title)));
+            Ok(())
+        });
+        if showing {
+            // Apple needs a moment before the new song shows up in the list.
+            let (events, source) = (self.events.clone(), self.view.source.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let _ = events.send(AppEvent::Reload(source));
+            });
+        }
+    }
+
+    /// `J` / `K`: scroll the lyrics by hand.
+    fn scroll_lyrics(&mut self, delta: isize) {
+        let Some(lyrics) = &self.lyrics else { return };
+        let current = self.lyrics_scroll(); // 0 again if the hold time passed.
+        let max = lyrics.lines.len() as isize;
+        self.lyrics_scroll = (current + delta).clamp(-max, max);
+        self.lyrics_scroll_at = Instant::now();
     }
 
     fn change_volume(&mut self, step: f64) {
@@ -547,11 +809,20 @@ impl App {
                 }
                 None => self.input = Some(String::new()),
             },
-            SIDEBAR_QUEUE => self.load_list(ListRequest {
-                title: "Queue".into(),
-                source: ListSource::Queue,
-                nested: false,
-            }),
+            SIDEBAR_QUEUE | SIDEBAR_RECENT | SIDEBAR_ALBUMS | SIDEBAR_ARTISTS => {
+                let source = match index {
+                    SIDEBAR_QUEUE => ListSource::Queue,
+                    SIDEBAR_RECENT => ListSource::Recent,
+                    SIDEBAR_ALBUMS => ListSource::Albums,
+                    _ => ListSource::Artists,
+                };
+                self.load_list(ListRequest {
+                    title: SIDEBAR_NAMES[index].into(),
+                    source,
+                    nested: false,
+                    refresh: false,
+                });
+            }
             _ => {
                 let Some(playlist) = self.playlists.get(index - SIDEBAR_FIXED).cloned() else {
                     return;
@@ -560,6 +831,7 @@ impl App {
                     title: playlist.title,
                     source: ListSource::Container { kind: playlist.kind, id: playlist.id },
                     nested: false,
+                    refresh: false,
                 });
             }
         }
@@ -575,17 +847,29 @@ impl App {
             ListSource::Container { kind, id } => {
                 self.command(move |p| async move { p.play_container(&kind, &id, index).await })
             }
-            ListSource::Search => match item.kind.as_str() {
-                "songs" => self.command(move |p| async move { p.play_song(&item.id).await }),
-                // Albums and playlists open as a list first; Enter on a song plays it.
-                _ => self.load_list(ListRequest {
-                    title: item.title,
-                    source: ListSource::Container { kind: item.kind, id: item.id },
-                    nested: true,
-                }),
-            },
+            ListSource::Recent => {
+                let ids: Vec<String> = self.view.items.iter().map(|t| t.id.clone()).collect();
+                self.command(move |p| async move { p.play_songs(&ids, index).await })
+            }
+            ListSource::Search
+            | ListSource::Albums
+            | ListSource::Artists
+            | ListSource::ArtistAlbums { .. } => self.open_item(item),
             ListSource::Empty => {}
         }
+    }
+
+    /// Plays a song, or opens an album / playlist / artist as a nested list.
+    fn open_item(&mut self, item: Track) {
+        let source = match item.kind.as_str() {
+            "songs" => {
+                self.command(move |p| async move { p.play_song(&item.id).await });
+                return;
+            }
+            "library-artists" => ListSource::ArtistAlbums { id: item.id },
+            _ => ListSource::Container { kind: item.kind, id: item.id },
+        };
+        self.load_list(ListRequest { title: item.title, source, nested: true, refresh: false });
     }
 
     /// `h` / Backspace / Esc: previous list, or back to the sidebar.
@@ -602,12 +886,20 @@ impl App {
     /// `u`: reload playlists and the current list.
     fn refresh(&mut self) {
         self.load_playlists();
-        if matches!(self.view.source, ListSource::Queue | ListSource::Container { .. }) {
-            self.load_list(ListRequest {
-                title: self.view.title.clone(),
-                source: self.view.source.clone(),
-                nested: false,
-            });
+        self.reload_view();
+    }
+
+    /// Loads the list on screen again (not search results: they do not change).
+    fn reload_view(&mut self) {
+        if matches!(self.view.source, ListSource::Search | ListSource::Empty) {
+            return;
         }
+        // `refresh`: replace it in place, so a nested list keeps its way back.
+        self.load_list(ListRequest {
+            title: self.view.title.clone(),
+            source: self.view.source.clone(),
+            nested: false,
+            refresh: true,
+        });
     }
 }

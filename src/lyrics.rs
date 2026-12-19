@@ -62,6 +62,9 @@ struct Record {
 ///
 /// Some LRCLIB records are wrongly marked "instrumental", so that flag is only
 /// used when no record has any lyrics.
+///
+/// Lyrics in Latin letters ("Roman", e.g. Hinglish) win over other scripts:
+/// terminals cannot join Devanagari or right-to-left Urdu letters properly.
 pub async fn fetch(
     http: &reqwest::Client,
     title: &str,
@@ -88,8 +91,10 @@ pub async fn fetch(
     }
 
     // Search with the full artist first, then with only the first name.
+    // Stop as soon as there are synced lyrics in Latin letters.
     for search_artist in [artist, main_artist(artist)] {
-        if records.iter().any(has_synced) {
+        if records.iter().any(|r| has_synced(r) && r.synced_lyrics.as_deref().is_some_and(is_latin))
+        {
             break;
         }
         let search = Url::parse_with_params(
@@ -114,17 +119,38 @@ fn has_synced(record: &Record) -> bool {
     record.synced_lyrics.as_deref().is_some_and(|text| !parse_lrc(text).is_empty())
 }
 
+/// `true` when most letters are Latin (a–z with accents), so the terminal can
+/// draw them. Digits, spaces and punctuation are ignored.
+fn is_latin(text: &str) -> bool {
+    let (mut latin, mut letters) = (0usize, 0usize);
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        letters += 1;
+        if (c as u32) < 0x250 {
+            latin += 1; // Basic Latin up to Latin Extended-B
+        }
+    }
+    letters > 0 && latin * 10 >= letters * 8
+}
+
+/// The first text in Latin letters, or else the first text at all.
+fn prefer_latin<'a>(texts: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
+    texts.clone().find(|text| is_latin(text)).or_else(|| texts.into_iter().next())
+}
+
 /// Picks the best record: synced lyrics, then plain lyrics, then instrumental.
+/// Within each, Latin-letter lyrics come first (see [`is_latin`]).
 fn best(records: Vec<Record>) -> Option<Lyrics> {
-    if let Some(text) =
-        records.iter().find(|r| has_synced(r)).and_then(|r| r.synced_lyrics.as_deref())
-    {
+    let synced =
+        records.iter().filter(|r| has_synced(r)).filter_map(|r| r.synced_lyrics.as_deref());
+    if let Some(text) = prefer_latin(synced) {
         return Some(Lyrics { lines: parse_lrc(text), synced: true });
     }
-    let plain = records
-        .iter()
-        .filter_map(|r| r.plain_lyrics.as_deref())
-        .find(|text| !text.trim().is_empty());
+    let plain = prefer_latin(
+        records
+            .iter()
+            .filter_map(|r| r.plain_lyrics.as_deref())
+            .filter(|text| !text.trim().is_empty()),
+    );
     if let Some(text) = plain {
         let lines =
             text.lines().map(|line| Line { time: 0.0, text: line.trim().to_string() }).collect();
@@ -209,6 +235,21 @@ mod tests {
         assert!(lyrics.synced);
         assert_eq!(lyrics.lines[0].text, "hello");
         assert_eq!(main_artist("Mithoon & Arijit Singh"), "Mithoon");
+    }
+
+    #[test]
+    fn prefers_latin_letters() {
+        let record = |text: &str| Record {
+            synced_lyrics: Some(format!("[00:01.00]{text}")),
+            plain_lyrics: None,
+            instrumental: false,
+        };
+        let lyrics = best(vec![record("तुम ही हो"), record("Tum hi ho")]).unwrap();
+        assert_eq!(lyrics.lines[0].text, "Tum hi ho");
+        // No Latin version: the other script is still used.
+        let lyrics = best(vec![record("बिना माही")]).unwrap();
+        assert_eq!(lyrics.lines[0].text, "बिना माही");
+        assert!(is_latin("Café, 2 times!") && !is_latin("ماہی وے"));
     }
 
     #[test]

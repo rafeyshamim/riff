@@ -17,14 +17,27 @@ use tokio::sync::{mpsc, watch};
 use crate::{app::AppEvent, player::PlayerState};
 
 /// Commands that arrive from outside (media keys, bar buttons, playerctl).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MprisCmd {
     PlayPause,
     Play,
     Pause,
     Next,
     Previous,
+    /// Move by this many seconds (negative = back).
+    Seek(f64),
+    /// Jump to this position, in seconds (the bar's slider).
+    SetPosition(f64),
+    /// 0.0 to 1.0.
+    SetVolume(f64),
+    SetShuffle(bool),
+    /// 0 = off, 1 = repeat one, 2 = repeat all.
+    SetRepeat(u8),
 }
+
+/// A position jump bigger than this (seconds) is reported as "seeked", so bars
+/// move their slider at once instead of waiting.
+const SEEK_JUMP: f64 = 2.0;
 
 /// Starts the MPRIS service. Send new player states into the returned sender.
 /// If D-Bus is not available, riff simply works without MPRIS.
@@ -52,28 +65,62 @@ async fn serve(
         .can_pause(true)
         .can_go_next(true)
         .can_go_previous(true)
+        .can_seek(true)
         .can_control(true)
         .build()
         .await?;
 
     // Each D-Bus command is forwarded to the app as an event.
-    let forward = |cmd: MprisCmd| {
+    let send = {
         let events = events.clone();
-        move |_: &Player| {
+        move |cmd: MprisCmd| {
             let _ = events.send(AppEvent::Mpris(cmd));
         }
+    };
+    let forward = |cmd: MprisCmd| {
+        let send = send.clone();
+        move |_: &Player| send(cmd)
     };
     player.connect_play_pause(forward(MprisCmd::PlayPause));
     player.connect_play(forward(MprisCmd::Play));
     player.connect_pause(forward(MprisCmd::Pause));
     player.connect_next(forward(MprisCmd::Next));
     player.connect_previous(forward(MprisCmd::Previous));
+    let seconds = |time: Time| time.as_micros() as f64 / 1_000_000.0;
+    {
+        let send = send.clone();
+        player.connect_seek(move |_, offset| send(MprisCmd::Seek(seconds(offset))));
+    }
+    {
+        let send = send.clone();
+        player.connect_set_position(move |_, _track, position| {
+            send(MprisCmd::SetPosition(seconds(position)))
+        });
+    }
+    {
+        let send = send.clone();
+        player
+            .connect_set_volume(move |_, volume| send(MprisCmd::SetVolume(volume.clamp(0.0, 1.0))));
+    }
+    {
+        let send = send.clone();
+        player.connect_set_shuffle(move |_, on| send(MprisCmd::SetShuffle(on)));
+    }
+    player.connect_set_loop_status(move |_, status| {
+        send(MprisCmd::SetRepeat(match status {
+            LoopStatus::Track => 1,
+            LoopStatus::Playlist => 2,
+            LoopStatus::None => 0,
+        }))
+    });
 
     tokio::task::spawn_local(player.run());
 
     let mut last = PlayerState::default();
+    let mut last_at = std::time::Instant::now();
     while states.changed().await.is_ok() {
         let state = states.borrow_and_update().clone();
+        let now = std::time::Instant::now();
 
         if state.playing != last.playing || state.item_id != last.item_id {
             let status = match (state.playing, state.item_id.is_empty()) {
@@ -102,10 +149,20 @@ async fn serve(
             };
             player.set_loop_status(status).await?;
         }
-        // Position is read on demand by clients, so no signal is needed.
-        player.set_position(Time::from_millis((state.position * 1000.0) as i64));
+        // Clients read the position on demand; only jumps need a signal.
+        let position = Time::from_millis((state.position * 1000.0) as i64);
+        player.set_position(position);
+        let expected = last.position
+            + if last.playing { now.duration_since(last_at).as_secs_f64() } else { 0.0 };
+        if state.item_id == last.item_id
+            && !state.item_id.is_empty()
+            && (state.position - expected).abs() > SEEK_JUMP
+        {
+            player.seeked(position).await?;
+        }
 
         last = state;
+        last_at = now;
     }
     Ok(())
 }

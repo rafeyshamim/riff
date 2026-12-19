@@ -72,9 +72,36 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_now_playing(frame, app, now_playing);
     draw_footer(frame, app, footer);
 
+    if app.picker_popup.is_some() {
+        draw_picker(frame, app);
+    }
     if app.show_help {
         draw_help(frame);
     }
+}
+
+/// The "add to playlist" popup.
+fn draw_picker(frame: &mut Frame, app: &mut App) {
+    let Some(picker) = app.picker_popup.as_mut() else { return };
+    let area = frame.area();
+    let width = 50.min(area.width);
+    let height = (picker.playlists.len() as u16 + 3).clamp(5, 20).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let items: Vec<ListItem> =
+        picker.playlists.iter().map(|p| ListItem::new(format!("☰ {}", p.title))).collect();
+    let title = format!("Add \"{}\" to", picker.song.title);
+    let list = List::new(items)
+        .block(panel(&title, true).title_bottom(
+            Line::styled(" Enter add · Esc cancel ", Style::new().fg(DIM)).centered(),
+        ))
+        .highlight_style(highlight());
+    frame.render_widget(Clear, popup);
+    frame.render_stateful_widget(list, popup, &mut picker.state);
 }
 
 /// A rounded panel; the focused one gets an accent border.
@@ -95,8 +122,9 @@ fn format_time(seconds: f64) -> String {
 /// Icon for each kind of row.
 fn icon(kind: &str) -> &'static str {
     match kind {
-        "albums" => "◉",
+        "albums" | "library-albums" => "◉",
         "playlists" | "library-playlists" => "☰",
+        "library-artists" => "☺",
         _ => "♪",
     }
 }
@@ -114,6 +142,9 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
             let symbol = match index {
                 0 => "⌕",
                 1 => "≡",
+                2 => "↺",
+                3 => "◉",
+                4 => "☺",
                 _ => "☰",
             };
             ListItem::new(format!("{symbol} {name}"))
@@ -130,7 +161,10 @@ fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
     // Library songs (queue, your playlists) can have other ids than the playing
     // song, so those lists also match by title + artist. Search results do not
     // (several versions of one song would all get the marker).
-    let match_by_name = matches!(app.view.source, ListSource::Queue | ListSource::Container { .. });
+    let match_by_name = matches!(
+        app.view.source,
+        ListSource::Queue | ListSource::Container { .. } | ListSource::Recent
+    );
     let state = &app.state;
     let is_playing = |track: &Track| {
         (!state.item_id.is_empty() && track.id == state.item_id)
@@ -224,9 +258,11 @@ fn draw_lyrics(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let current = lyrics.current_line(app.position());
-    // Keep the current line in the middle of the panel.
-    let start = current.map_or(0, |index| index.saturating_sub(inner_height / 2));
+    let current = lyrics.current_line(app.position() + app.lyrics_offset);
+    // Keep the current line in the middle of the panel; J/K move away from it.
+    let middle = current.map_or(0, |index| index.saturating_sub(inner_height / 2));
+    let last = lyrics.lines.len().saturating_sub(1) as isize;
+    let start = (middle as isize + app.lyrics_scroll()).clamp(0, last.max(0)) as usize;
     let lines: Vec<Line> = lyrics
         .lines
         .iter()
@@ -244,11 +280,14 @@ fn draw_lyrics(frame: &mut Frame, app: &App, area: Rect) {
             Line::styled(line.text.clone(), style)
         })
         .collect();
-    let title = if lyrics.synced { "Lyrics" } else { "Lyrics (not synced)" };
+    let mut title = if lyrics.synced { "Lyrics".to_string() } else { "Lyrics (not synced)".into() };
+    if app.lyrics_offset != 0.0 {
+        title.push_str(&format!(" {:+.1}s", app.lyrics_offset));
+    }
     let paragraph = Paragraph::new(lines)
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
-        .block(panel(title, false));
+        .block(panel(&title, false));
     frame.render_widget(paragraph, area);
 }
 
@@ -289,6 +328,7 @@ fn draw_now_playing(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(if state.playing { "▶ " } else { "⏸ " }, Style::new().fg(ACCENT)),
             Span::styled(state.title.as_str(), Style::new().bold()),
             Span::styled(format!(" — {}", details.join(" · ")), Style::new().fg(DIM)),
+            Span::styled(if app.liked == Some(true) { "  ♥" } else { "" }, Style::new().fg(ACCENT)),
         ])
     };
     frame.render_widget(Paragraph::new(song), song_area);
@@ -331,7 +371,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Line::styled(format!(" {status}"), Style::new().fg(Color::Yellow))
     } else {
         Line::styled(
-            " space play/pause · n/p next/prev · ←/→ seek · +/- volume · / search · ? help · q quit · d detach",
+            " space play/pause · n/p next/prev · ←/→ seek · +/- volume · / search · L like · a add · ? help · q quit",
             Style::new().fg(DIM),
         )
     };
@@ -353,13 +393,17 @@ const HELP: &[(&str, &str)] = &[
     ("h / Esc", "go back"),
     ("Tab", "switch panel"),
     ("u", "refresh playlists and list"),
+    ("L", "like / unlike (selected or playing song)"),
+    ("a", "add song to one of your playlists"),
+    ("J / K", "scroll lyrics"),
+    ("[ / ]", "lyrics timing -/+ 0.5 s"),
     ("q", "quit and stop the music"),
     ("d", "quit but keep the music playing"),
 ];
 
 fn draw_help(frame: &mut Frame) {
     let area = frame.area();
-    let width = 52.min(area.width);
+    let width = 60.min(area.width);
     let height = (HELP.len() as u16 + 4).min(area.height);
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
