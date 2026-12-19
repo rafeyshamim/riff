@@ -52,6 +52,10 @@ const ERROR_RETRY_MAX: Duration = Duration::from_secs(10);
 const GIVE_UP_AFTER: u32 = 8;
 /// Most clients at once (the TUI, `riff status`, … need one each).
 const MAX_CLIENTS: usize = 16;
+/// How often the daemon checks whether a session refresh is due.
+const REFRESH_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// After a failed background refresh, wait this long before the next try.
+const REFRESH_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 /// Most requests one client may have running at once.
 const MAX_REQUESTS_PER_CLIENT: usize = 32;
 
@@ -108,6 +112,7 @@ async fn serve() -> Result<()> {
     let mpris_state = mpris::spawn(mpris_tx);
     tokio::spawn(run_mpris_commands(context.clone(), mpris_rx));
     tokio::spawn(poll_state(context.clone(), state_tx, mpris_state));
+    tokio::spawn(refresh_when_due(context.clone()));
 
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -214,6 +219,27 @@ async fn poll_state(
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = context.poke.notified() => {}
+        }
+    }
+}
+
+/// Renews the session (login cookie + web token) in a hidden tab when it is
+/// due (rules in `token.rs`), so start-up never waits for it and a player that
+/// runs for days stays signed in. The music keeps playing.
+async fn refresh_when_due(context: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(REFRESH_CHECK_EVERY).await;
+        let due = crate::token::load().is_some_and(|saved| saved.refresh_due());
+        let ready = matches!(&*context.state.borrow(), Some(Ok(state)) if state.ready);
+        if !due || !ready {
+            continue;
+        }
+        match context.player.refresh_in_background().await {
+            Ok(()) => eprintln!("session refreshed"),
+            Err(error) => {
+                eprintln!("session refresh failed (will try again later): {error:#}");
+                tokio::time::sleep(REFRESH_RETRY_AFTER).await;
+            }
         }
     }
 }

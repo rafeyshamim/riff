@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
@@ -92,8 +92,6 @@ pub async fn fetch(
     duration: f64,
     prefer_latin: bool,
 ) -> Result<Option<Lyrics>> {
-    let mut records = Vec::new();
-
     let exact = Url::parse_with_params(
         &format!("{API}/get"),
         &[
@@ -103,34 +101,44 @@ pub async fn fetch(
             ("duration", &format!("{}", duration.round() as u64)),
         ],
     )?;
-    let response = http.get(exact).timeout(Duration::from_secs(10)).send().await?;
-    if response.status().is_success() {
-        records.push(serde_json::from_slice::<Record>(&read_limited(response, MAX_ANSWER).await?)?);
-    } else if response.status() != StatusCode::NOT_FOUND {
-        response.error_for_status()?;
+    let get_exact = async {
+        let response = http.get(exact).timeout(Duration::from_secs(10)).send().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let response = response.error_for_status()?;
+        let record = serde_json::from_slice::<Record>(&read_limited(response, MAX_ANSWER).await?)?;
+        anyhow::Ok(vec![record])
+    };
+    // The exact lookup and the search run at the same time (about half the wait).
+    let (exact, searched) = tokio::join!(get_exact, search(http, title, artist));
+    if let (Err(error), Err(_)) = (&exact, &searched) {
+        bail!("lyrics lookup failed: {error:#}");
     }
+    let mut records = exact.unwrap_or_default();
+    records.extend(searched.unwrap_or_default());
 
-    // Search with the full artist first, then with only the first name.
-    // Stop as soon as there are synced lyrics (in Latin letters, if preferred).
+    // Nothing good yet: try again with only the first artist name.
     let good_enough = |r: &Record| {
         has_synced(r) && (!prefer_latin || r.synced_lyrics.as_deref().is_some_and(is_latin))
     };
-    for search_artist in [artist, main_artist(artist)] {
-        if records.iter().any(good_enough) {
-            break;
-        }
-        let search = Url::parse_with_params(
-            &format!("{API}/search"),
-            &[("track_name", clean_title(title).as_str()), ("artist_name", search_artist)],
-        )?;
-        let response =
-            http.get(search).timeout(Duration::from_secs(10)).send().await?.error_for_status()?;
-        let found: Vec<Record> =
-            serde_json::from_slice(&read_limited(response, MAX_ANSWER).await?)?;
-        records.extend(found);
+    let first = main_artist(artist);
+    if !records.iter().any(good_enough) && first != artist {
+        records.extend(search(http, title, first).await?);
     }
 
     Ok(best(records, prefer_latin))
+}
+
+/// LRCLIB search by title (cleaned) and artist.
+async fn search(http: &reqwest::Client, title: &str, artist: &str) -> Result<Vec<Record>> {
+    let url = Url::parse_with_params(
+        &format!("{API}/search"),
+        &[("track_name", clean_title(title).as_str()), ("artist_name", artist)],
+    )?;
+    let response =
+        http.get(url).timeout(Duration::from_secs(10)).send().await?.error_for_status()?;
+    Ok(serde_json::from_slice(&read_limited(response, MAX_ANSWER).await?)?)
 }
 
 fn has_synced(record: &Record) -> bool {

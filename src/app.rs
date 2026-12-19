@@ -232,6 +232,9 @@ pub struct App {
     prefetched_at: Option<Instant>,
     /// Song whose follower (next in the queue) was already loaded ahead.
     lookahead_for: String,
+    /// "Starting …" message while a chosen song loads (see `show_starting`).
+    starting: Option<(String, Instant)>,
+    starting_title: String,
 
     /// Draws images in the terminal (kitty, sixel, … or colored blocks).
     picker: Picker,
@@ -293,6 +296,8 @@ impl App {
             last_cache_save: Instant::now(),
             prefetched_at: None,
             lookahead_for: String::new(),
+            starting: None,
+            starting_title: String::new(),
             picker,
             artwork: None,
             artwork_url: String::new(),
@@ -313,12 +318,26 @@ impl App {
         if self.state.duration > 0.0 { position.min(self.state.duration) } else { position }
     }
 
-    /// Footer message, if one was set in the last 4 seconds.
+    /// Footer message, if one was set in the last 4 seconds; otherwise
+    /// "Starting …" while a chosen song is still loading (up to 20 s).
     pub fn status(&self) -> Option<&str> {
         self.status
             .as_ref()
             .filter(|(_, at)| at.elapsed().as_secs() < 4)
+            .or(self.starting.as_ref().filter(|(_, at)| at.elapsed().as_secs() < 20))
             .map(|(text, _)| text.as_str())
+    }
+
+    /// Shows "Starting <title>…" until the song really plays (Apple needs a
+    /// few seconds to load it), so a key press always gets an answer at once.
+    fn show_starting(&mut self, title: &str) {
+        let text = if title.is_empty() {
+            "Starting…".to_string()
+        } else {
+            format!("Starting “{title}”…")
+        };
+        self.starting = Some((text, Instant::now()));
+        self.starting_title = title.to_string();
     }
 
     fn set_status(&mut self, text: impl Into<String>) {
@@ -672,7 +691,10 @@ impl App {
                     self.artwork = image.map(|image| self.picker.new_resize_protocol(image));
                 }
             }
-            AppEvent::Status(text) => self.set_status(text),
+            AppEvent::Status(text) => {
+                self.starting = None; // an error ends the wait
+                self.set_status(text)
+            }
             AppEvent::Reload(source) => {
                 if self.view.source == source && self.pending.is_none() {
                     self.reload_view();
@@ -692,6 +714,15 @@ impl App {
         self.connection_error = None;
         self.state = state;
         self.state_at = Instant::now();
+        // The chosen song plays now: the message is done.
+        if self.starting.is_some()
+            && self.state.playing
+            && self.state.position > 0.0
+            && (self.state.title == self.starting_title
+                || (song_changed && self.starting_title.is_empty()))
+        {
+            self.starting = None;
+        }
 
         // Playlists first; when they arrive the rest of the library is loaded
         // ahead (and again every 15 minutes).
@@ -1135,6 +1166,17 @@ impl App {
     fn activate_list_item(&mut self) {
         let Some(index) = self.view.state.selected() else { return };
         let Some(item) = self.view.items.get(index).cloned() else { return };
+        if item.kind == "songs"
+            || !matches!(
+                self.view.source,
+                ListSource::Search
+                    | ListSource::Albums
+                    | ListSource::Artists
+                    | ListSource::ArtistAlbums { .. }
+            )
+        {
+            self.show_starting(&item.title);
+        }
         match self.view.source.clone() {
             ListSource::Queue => {
                 self.command(move |p| async move { p.play_queue_index(index).await })
@@ -1278,7 +1320,35 @@ pub mod tests {
             App::new(player, reqwest::Client::new(), events, Picker::halfblocks(), settings);
         app.search_history.clear();
         app.history_file = None;
+        // Never the real disk cache in tests.
+        app.lists = cache::Store::load(None, 10);
+        app.lyrics_cache = cache::Store::load(None, 10);
+        app.playlists.clear();
         app
+    }
+
+    #[test]
+    fn starting_message_stays_until_the_song_plays() {
+        let mut app = test_app(Settings::default());
+        app.show_starting("Tum Hi Ho");
+        assert_eq!(app.status(), Some("Starting “Tum Hi Ho”…"));
+        // Still the old song: the message stays.
+        let old = PlayerState {
+            playing: true,
+            position: 1.0,
+            title: "Other".into(),
+            ..PlayerState::default()
+        };
+        app.on_state(old);
+        assert!(app.status().is_some());
+        let new = PlayerState {
+            playing: true,
+            position: 0.5,
+            title: "Tum Hi Ho".into(),
+            ..PlayerState::default()
+        };
+        app.on_state(new);
+        assert_eq!(app.status(), None);
     }
 
     fn press(app: &mut App, code: KeyCode) {

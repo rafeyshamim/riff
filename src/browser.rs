@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cdp::{Cdp, Page},
-    config::{self, BROWSER_CANDIDATES, LOGIN_CLASS, MUSIC_URL},
+    config::{self, BROWSER_CANDIDATES, LIGHT_URL, LOGIN_CLASS, MUSIC_URL},
 };
 
 // ─── Finding the browser ─────────────────────────────────────────────────────
@@ -306,10 +306,21 @@ impl Browser {
         loop {
             let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
             let infos = targets["targetInfos"].as_array().cloned().unwrap_or_default();
-            let music = infos.iter().find(|t| {
+            let is_music = |t: &&Value, light_only: bool| {
                 t["type"] == "page"
-                    && t["url"].as_str().is_some_and(|url| url.contains("music.apple.com"))
-            });
+                    && t["url"].as_str().is_some_and(|url| {
+                        if light_only {
+                            url.starts_with(LIGHT_URL)
+                        } else {
+                            url.contains("music.apple.com")
+                        }
+                    })
+            };
+            // The light page first: a second tab may be open for a session refresh.
+            let music = infos
+                .iter()
+                .find(|t| is_music(t, true))
+                .or_else(|| infos.iter().find(|t| is_music(t, false)));
             if let Some(target_id) = music.and_then(|t| t["targetId"].as_str()) {
                 let attached = self
                     .cdp

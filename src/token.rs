@@ -65,7 +65,7 @@ impl WebToken {
         !self.token.is_empty() && self.exp > now() + MUST_RENEW
     }
 
-    /// Should be renewed (or the session refreshed) at the next cold start.
+    /// Should be renewed: the daemon then refreshes the session in a hidden tab.
     pub fn refresh_due(&self) -> bool {
         self.exp <= now() + RENEW_SOON
             || (self.logged_in && now().saturating_sub(self.refreshed_at) > SESSION_MAX_AGE)

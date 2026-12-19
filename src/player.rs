@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -261,6 +261,33 @@ fn light_setup_js(token: &WebToken) -> String {
 }
 
 /// Polls `condition` (JavaScript returning true/false) until it is true.
+/// Waits until the web app on `cdp` gave out a web token, then (with a login)
+/// until it signed in and renewed the login cookie. Times out after ~1 minute.
+async fn read_fresh_token(cdp: &Page) -> Result<WebToken> {
+    let started = Instant::now();
+    let token = loop {
+        let value = cdp.eval(READ_TOKEN_JS).await.unwrap_or(Value::Null);
+        if let Ok(found) = serde_json::from_value::<WebToken>(value)
+            && found.is_usable()
+        {
+            break found;
+        }
+        if started.elapsed() > Duration::from_secs(45) {
+            bail!("could not get a web token from music.apple.com (check your internet)");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    // Give the web app time to sign in and renew the login cookie
+    // (only when there is a login; otherwise there is nothing to wait for).
+    if token.logged_in {
+        let signed_in = "(() => { try { return MusicKit.getInstance().isAuthorized === true; } \
+                         catch (e) { return false; } })()";
+        wait_for(cdp, signed_in, Duration::from_secs(10), "sign-in").await.ok();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    Ok(token)
+}
+
 async fn wait_for(cdp: &Page, condition: &str, timeout: Duration, what: &str) -> Result<()> {
     let started = Instant::now();
     loop {
@@ -318,11 +345,6 @@ impl Player {
         *self.page.lock().await = None;
     }
 
-    /// `true` while the browser process runs.
-    async fn browser_alive(&self) -> bool {
-        self.browser.lock().await.as_mut().is_some_and(Browser::is_alive)
-    }
-
     /// The music page of the running browser; starts the browser on `url`
     /// first if it is not running.
     async fn open(&self, url: &str) -> Result<Page> {
@@ -352,17 +374,10 @@ impl Player {
     /// Refreshes the session first when needed (rules in `token.rs`).
     async fn start(&self) -> Result<Page> {
         let forced = self.force_refresh.swap(false, Ordering::SeqCst);
-        let running = self.browser_alive().await;
         let token = match token::load() {
-            // Fine as it is. A running (maybe playing) player is never restarted for
-            // a refresh that can wait.
-            Some(saved) if saved.is_usable() && !forced && (running || !saved.refresh_due()) => {
-                saved
-            }
-            // A refresh is due but not required: if it fails (offline?), keep going.
-            Some(saved) if saved.is_usable() && !forced => {
-                self.refresh_session().await.unwrap_or(saved)
-            }
+            // Still usable: start at once. A refresh that is due is done later in a
+            // background tab (see `refresh_in_background`), without waiting.
+            Some(saved) if saved.is_usable() && !forced => saved,
             // No usable token, or Apple rejected the login: a refresh is required.
             _ => self.refresh_session().await?,
         };
@@ -396,29 +411,7 @@ impl Player {
         .await
         .ok();
 
-        let started = Instant::now();
-        let token = loop {
-            let value = cdp.eval(READ_TOKEN_JS).await.unwrap_or(Value::Null);
-            if let Ok(found) = serde_json::from_value::<WebToken>(value)
-                && found.is_usable()
-            {
-                break found;
-            }
-            if started.elapsed() > Duration::from_secs(45) {
-                bail!("could not get a web token from music.apple.com (check your internet)");
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        };
-
-        // Give the web app time to sign in and renew the login cookie
-        // (only when there is a login; otherwise there is nothing to wait for).
-        if token.logged_in {
-            let signed_in = "(() => { try { return MusicKit.getInstance().isAuthorized === true; } \
-                             catch (e) { return false; } })()";
-            wait_for(&cdp, signed_in, Duration::from_secs(10), "sign-in").await.ok();
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
-
+        let token = read_fresh_token(&cdp).await?;
         let token = WebToken { refreshed_at: token::now(), ..token };
         token::save(&token)?;
         drop(cdp);
@@ -428,6 +421,70 @@ impl Player {
             running.close().await;
         }
         Ok(token)
+    }
+
+    /// Session refresh without stopping the music: opens Apple's web app in a
+    /// hidden second tab of the running browser, which renews the login cookie,
+    /// saves the fresh web token, and closes the tab again (frees its memory).
+    /// The daemon calls this when a refresh is due (rules in `token.rs`).
+    pub async fn refresh_in_background(&self) -> Result<()> {
+        let cdp = {
+            let mut browser = self.browser.lock().await;
+            match browser.as_mut() {
+                Some(running) => {
+                    if !running.is_alive() {
+                        bail!("the player is not running");
+                    }
+                    running.cdp.clone()
+                }
+                None => bail!("the player is not running"),
+            }
+        };
+        let created = cdp
+            .call(
+                None,
+                "Target.createTarget",
+                serde_json::json!({ "url": MUSIC_URL, "background": true }),
+            )
+            .await?;
+        let target_id =
+            created["targetId"].as_str().context("the browser did not open a tab")?.to_string();
+        let result = async {
+            let attached = cdp
+                .call(
+                    None,
+                    "Target.attachToTarget",
+                    serde_json::json!({ "targetId": target_id, "flatten": true }),
+                )
+                .await?;
+            let session =
+                attached["sessionId"].as_str().context("no session for the refresh tab")?;
+            let page = Page { cdp: cdp.clone(), session: session.to_string() };
+            read_fresh_token(&page).await
+        }
+        .await;
+        // The tab is always closed, also after an error.
+        let _ = cdp
+            .call(None, "Target.closeTarget", serde_json::json!({ "targetId": target_id }))
+            .await;
+        // The web app's memory stays in the (shared) renderer until the next
+        // garbage collection; run it now, and ask the browser to free caches.
+        if let Some(page) = self.page.lock().await.clone() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = page
+                .cdp
+                .call(Some(&page.session), "HeapProfiler.collectGarbage", serde_json::json!({}))
+                .await;
+        }
+        let _ = cdp
+            .call(
+                None,
+                "Memory.simulatePressureNotification",
+                serde_json::json!({ "level": "critical" }),
+            )
+            .await;
+        let token = result?;
+        token::save(&WebToken { refreshed_at: token::now(), ..token })
     }
 
     /// Runs raw JavaScript in the page (also used by `riff eval` for debugging).
