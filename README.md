@@ -1,6 +1,6 @@
 # riff
 
-Apple Music in your terminal: play, pause, search, playlists, queue and synced lyrics.
+Apple Music in your terminal: play, pause, search, playlists, queue, big album art and synced lyrics.
 
 ```
 ┌ Library ───────────┐┌ Search: arijit (30) ─────────────┐┌ Lyrics ─────────────┐
@@ -89,6 +89,7 @@ src/
 |-------------------------------|------------------------------------------------------|
 | change a key                  | `on_key` in `src/app.rs` (and the `HELP` list in `src/ui.rs`) |
 | change colors                 | `ACCENT` / `DIM` in `src/ui.rs`                      |
+| album art size                | `ARTWORK_MAX_HEIGHT` in `src/ui.rs`, `ARTWORK_SIZE` in `src/app.rs` |
 | seek / volume step            | `SEEK_STEP` / `VOLUME_STEP` in `src/app.rs`          |
 | add a MusicKit feature        | copy a function in `src/player.rs`                   |
 | use another browser           | `RIFF_BROWSER=/path/to/chrome riff`                  |
@@ -103,7 +104,8 @@ cargo test    # lyrics parser tests
 cargo fmt     # format (settings in rustfmt.toml)
 ```
 
-Dependencies (all Rust crates, pulled by cargo): ratatui + crossterm (TUI), tokio (async),
+Dependencies (all Rust crates, pulled by cargo): ratatui + crossterm (TUI), ratatui-image + image
+(album art: kitty / sixel / iTerm2 graphics, colored blocks elsewhere), tokio (async),
 tokio-tungstenite (WebSocket), reqwest (HTTP), serde/serde_json, mpris-server (D-Bus), dirs, anyhow.
 At runtime: Brave, Chrome or Chromium.
 

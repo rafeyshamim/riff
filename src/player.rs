@@ -57,6 +57,20 @@ pub struct PlayerState {
     pub repeat: u8,
     /// Apple Music id of the current song ("" when nothing is loaded).
     pub item_id: String,
+    /// Album art URL with `{w}`/`{h}` size placeholders ("" when unknown).
+    /// Use [`PlayerState::artwork_url`] to get a real URL.
+    pub artwork: String,
+}
+
+impl PlayerState {
+    /// Album art URL for a square image of `size` pixels, if the song has one.
+    pub fn artwork_url(&self, size: u32) -> Option<String> {
+        if self.artwork.is_empty() {
+            return None;
+        }
+        let size = size.to_string();
+        Some(self.artwork.replace("{w}", &size).replace("{h}", &size).replace("{f}", "jpg"))
+    }
 }
 
 /// One row in a list: a song, album or playlist.
@@ -333,6 +347,7 @@ impl Player {
                         shuffle: m.shuffleMode === 1,
                         repeat: m.repeatMode || 0,
                         itemId: it ? String(it.id) : '',
+                        artwork: (a.artwork && a.artwork.url) || (it && it.artworkURL) || '',
                     };
                 })()"#,
             )

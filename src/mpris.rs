@@ -83,8 +83,8 @@ async fn serve(
             };
             player.set_playback_status(status).await?;
         }
-        if (&state.item_id, &state.title, state.duration.round())
-            != (&last.item_id, &last.title, last.duration.round())
+        if (&state.item_id, &state.title, &state.artwork, state.duration.round())
+            != (&last.item_id, &last.title, &last.artwork, last.duration.round())
         {
             player.set_metadata(metadata(&state)).await?;
         }
@@ -117,6 +117,10 @@ fn metadata(state: &PlayerState) -> Metadata {
         .artist([state.artist.clone()])
         .album(state.album.clone())
         .length(Time::from_millis((state.duration * 1000.0) as i64));
+    // The bar / notification can show the cover too.
+    if let Some(url) = state.artwork_url(300) {
+        builder = builder.art_url(url);
+    }
     // Track ids must be D-Bus object paths: only letters, digits and `_`.
     let safe_id: String =
         state.item_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();

@@ -1,10 +1,13 @@
 //! Drawing the screen. Nothing here changes state; it only reads [`App`].
 //!
 //! ```text
-//! ┌ Library ─┐┌ List ───────────────┐┌ Lyrics ────────┐
-//! │ Search   ││ ♪ Song — Artist 3:45││   line before  │
-//! │ Queue    ││ ◉ Album — Artist    ││ ▸ current line │
-//! │ Playlist ││                     ││   line after   │
+//! ┌ Library ─┐┌ List ───────────────┐┌ Album ─────────┐
+//! │ Search   ││ ♪ Song — Artist 3:45││   ┌────────┐   │
+//! │ Queue    ││ ◉ Album — Artist    ││   │  art   │   │
+//! │ Playlist ││                     ││   └────────┘   │
+//! │          ││                     │└────────────────┘
+//! │          ││                     │┌ Lyrics ────────┐
+//! │          ││                     ││ ▸ current line │
 //! └──────────┘└─────────────────────┘└────────────────┘
 //! ┌ Now Playing ───────────────────────────────────────┐
 //! │ ▶ Title — Artist · Album        vol 80%  shuffle   │
@@ -23,10 +26,15 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, LineGauge, List, ListItem, Paragraph, Wrap},
 };
 
+use ratatui_image::{FilterType, Resize, StatefulImage};
+
 use crate::{
     app::{App, Focus},
     player::Track,
 };
+
+/// The album art may use at most this share of the right column's height (percent).
+const ARTWORK_MAX_HEIGHT: u16 = 60;
 
 /// Apple Music red, used for highlights.
 const ACCENT: Color = Color::Rgb(250, 45, 72);
@@ -41,14 +49,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .areas(frame.area());
 
     if main.width >= MIN_WIDTH_FOR_LYRICS {
-        let [sidebar, list, lyrics] = Layout::horizontal([
+        let [sidebar, list, right] = Layout::horizontal([
             Constraint::Length(26),
             Constraint::Min(30),
-            Constraint::Percentage(35),
+            Constraint::Percentage(40),
         ])
         .areas(main);
         draw_sidebar(frame, app, sidebar);
         draw_list(frame, app, list);
+        // Right column: big album art on top, lyrics below.
+        let art_height = artwork_height(app, right);
+        let [art, lyrics] =
+            Layout::vertical([Constraint::Length(art_height), Constraint::Min(3)]).areas(right);
+        draw_artwork(frame, app, art);
         draw_lyrics(frame, app, lyrics);
     } else {
         let [sidebar, list] =
@@ -142,6 +155,42 @@ fn list_row<'a>(track: &'a Track, playing_id: &str) -> ListItem<'a> {
             .push(Span::styled(format!("  {}", format_time(track.duration)), Style::new().fg(DIM)));
     }
     ListItem::new(Line::from(spans))
+}
+
+/// Height (in rows, with border) of the album art panel so the image is square
+/// and as big as the column allows.
+fn artwork_height(app: &App, column: Rect) -> u16 {
+    let (cell_w, cell_h) = app.cell_size();
+    let inner_width = column.width.saturating_sub(2) as u32;
+    // Rows needed for a square image as wide as the panel.
+    let rows_for_width = (inner_width * cell_w as u32 / cell_h as u32) as u16;
+    let max_rows = (column.height as u32 * ARTWORK_MAX_HEIGHT as u32 / 100) as u16;
+    rows_for_width.min(max_rows.saturating_sub(2)) + 2
+}
+
+fn draw_artwork(frame: &mut Frame, app: &mut App, area: Rect) {
+    let (cell_w, cell_h) = app.cell_size();
+    let nothing_playing = app.state.title.is_empty();
+    let block = panel("Album", false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let Some(artwork) = app.artwork.as_mut() else {
+        let text = if nothing_playing { "♪" } else { "No artwork" };
+        let y = inner.y + inner.height / 2;
+        let line = Rect { y, height: 1.min(inner.height), ..inner };
+        frame.render_widget(
+            Paragraph::new(Span::styled(text, Style::new().fg(DIM))).alignment(Alignment::Center),
+            line,
+        );
+        return;
+    };
+
+    // Center a square: width in cells = rows × (cell height / cell width).
+    let width = ((inner.height as u32 * cell_h as u32 / cell_w as u32) as u16).min(inner.width);
+    let square = Rect { x: inner.x + (inner.width - width) / 2, width, ..inner };
+    let image = StatefulImage::default().resize(Resize::Scale(Some(FilterType::Triangle)));
+    frame.render_stateful_widget(image, square, artwork);
 }
 
 fn draw_lyrics(frame: &mut Frame, app: &App, area: Rect) {

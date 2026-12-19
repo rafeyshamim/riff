@@ -30,6 +30,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use ratatui::crossterm::event::{Event, EventStream};
+use ratatui_image::picker::Picker;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -140,9 +141,12 @@ async fn run_tui() -> Result<()> {
         })
     };
 
-    let mut app = App::new(player, http.clone(), events_tx, mpris);
     // `ratatui::init` switches the terminal to full-screen mode and restores it on a panic.
     let mut terminal = ratatui::init();
+    // Ask the terminal which image protocol it supports (kitty, sixel, …).
+    // This must happen before key events are read. Falls back to colored blocks.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let mut app = App::new(player, http.clone(), events_tx, mpris, picker);
     let mut keys = EventStream::new();
     let mut redraw = tokio::time::interval(REDRAW_INTERVAL);
 

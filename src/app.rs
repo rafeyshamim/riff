@@ -14,10 +14,12 @@
 use std::{future::Future, sync::Arc, time::Instant};
 
 use anyhow::Result;
+use image::DynamicImage;
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     widgets::ListState,
 };
+use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -29,6 +31,9 @@ use crate::{
 /// How much one key press changes volume (5 %) and position (10 s).
 const VOLUME_STEP: f64 = 0.05;
 const SEEK_STEP: f64 = 10.0;
+
+/// Album art is downloaded at this size (pixels). Bigger = sharper, more data.
+const ARTWORK_SIZE: u32 = 600;
 
 /// Fixed sidebar entries before your playlists start.
 const SIDEBAR_SEARCH: usize = 0;
@@ -45,6 +50,8 @@ pub enum AppEvent {
     List { request: ListRequest, result: Result<Vec<Track>, String> },
     /// Lyrics for the song with this id (`None` = not found).
     Lyrics { item_id: String, lyrics: Option<Lyrics> },
+    /// Album art downloaded from `url` (`None` = failed).
+    Artwork { url: String, image: Option<DynamicImage> },
     /// A short message for the footer, for example an error.
     Status(String),
     /// A command from media keys or the bar.
@@ -142,6 +149,13 @@ pub struct App {
     lyrics_item: String,
     pub lyrics_loading: bool,
 
+    /// Draws images in the terminal (kitty, sixel, … or colored blocks).
+    picker: Picker,
+    /// The current album art, ready to draw.
+    pub artwork: Option<StatefulProtocol>,
+    /// URL of the album art shown (or being downloaded).
+    artwork_url: String,
+
     status: Option<(String, Instant)>,
     pub show_help: bool,
     pub quit: Option<Quit>,
@@ -153,6 +167,7 @@ impl App {
         http: reqwest::Client,
         events: mpsc::UnboundedSender<AppEvent>,
         mpris: watch::Sender<PlayerState>,
+        picker: Picker,
     ) -> Self {
         let mut sidebar = ListState::default();
         sidebar.select(Some(SIDEBAR_SEARCH));
@@ -177,6 +192,9 @@ impl App {
             lyrics: None,
             lyrics_item: String::new(),
             lyrics_loading: false,
+            picker,
+            artwork: None,
+            artwork_url: String::new(),
             status: None,
             show_help: false,
             quit: None,
@@ -271,6 +289,35 @@ impl App {
         });
     }
 
+    /// Downloads and decodes album art in the background.
+    fn load_artwork(&mut self, url: String) {
+        self.artwork_url = url.clone();
+        let (http, events) = (self.http.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let bytes = match http.get(&url).send().await.and_then(|r| r.error_for_status()) {
+                Ok(response) => response.bytes().await.ok(),
+                Err(_) => None,
+            };
+            // Decoding a JPEG takes a few milliseconds: keep it off the async threads.
+            let image = match bytes {
+                Some(bytes) => {
+                    tokio::task::spawn_blocking(move || image::load_from_memory(&bytes).ok())
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            let _ = events.send(AppEvent::Artwork { url, image });
+        });
+    }
+
+    /// Size of one terminal cell in pixels (width, height), used to keep art square.
+    pub fn cell_size(&self) -> (u16, u16) {
+        let size = self.picker.font_size();
+        (size.width.max(1), size.height.max(1))
+    }
+
     // ── Events from background tasks ─────────────────────────────────────────
 
     pub fn on_event(&mut self, event: AppEvent) {
@@ -291,6 +338,11 @@ impl App {
                 if item_id == self.lyrics_item {
                     self.lyrics = lyrics;
                     self.lyrics_loading = false;
+                }
+            }
+            AppEvent::Artwork { url, image } => {
+                if url == self.artwork_url {
+                    self.artwork = image.map(|image| self.picker.new_resize_protocol(image));
                 }
             }
             AppEvent::Status(text) => self.set_status(text),
@@ -320,6 +372,14 @@ impl App {
             && self.state.item_id != self.lyrics_item
         {
             self.load_lyrics();
+        }
+        match self.state.artwork_url(ARTWORK_SIZE) {
+            Some(url) if url != self.artwork_url => self.load_artwork(url),
+            None if song_changed => {
+                self.artwork = None;
+                self.artwork_url.clear();
+            }
+            _ => {}
         }
         if song_changed && self.view.source == ListSource::Queue && self.pending.is_none() {
             self.load_list(ListRequest {
