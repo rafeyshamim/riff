@@ -1,0 +1,12 @@
+# Rust build output
+/target
+
+# Editor / OS leftovers
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Backups
+*.bak

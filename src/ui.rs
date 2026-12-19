@@ -1,0 +1,325 @@
+//! Drawing the screen. Nothing here changes state; it only reads [`App`].
+//!
+//! ```text
+//! ┌ Library ─┐┌ List ───────────────┐┌ Lyrics ────────┐
+//! │ Search   ││ ♪ Song — Artist 3:45││   line before  │
+//! │ Queue    ││ ◉ Album — Artist    ││ ▸ current line │
+//! │ Playlist ││                     ││   line after   │
+//! └──────────┘└─────────────────────┘└────────────────┘
+//! ┌ Now Playing ───────────────────────────────────────┐
+//! │ ▶ Title — Artist · Album        vol 80%  shuffle   │
+//! │ 1:23 ━━━━━━━━━━━━━━──────────────────────── 3:45   │
+//! └────────────────────────────────────────────────────┘
+//!  key hints / search box / messages
+//! ```
+//!
+//! Colors live in the constants below; change them to restyle riff.
+
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, LineGauge, List, ListItem, Paragraph, Wrap},
+};
+
+use crate::{
+    app::{App, Focus},
+    player::Track,
+};
+
+/// Apple Music red, used for highlights.
+const ACCENT: Color = Color::Rgb(250, 45, 72);
+/// Secondary text (artists, durations, hints).
+const DIM: Color = Color::DarkGray;
+/// Panels narrower than this hide the lyrics column.
+const MIN_WIDTH_FOR_LYRICS: u16 = 100;
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let [main, now_playing, footer] =
+        Layout::vertical([Constraint::Min(6), Constraint::Length(4), Constraint::Length(1)])
+            .areas(frame.area());
+
+    if main.width >= MIN_WIDTH_FOR_LYRICS {
+        let [sidebar, list, lyrics] = Layout::horizontal([
+            Constraint::Length(26),
+            Constraint::Min(30),
+            Constraint::Percentage(35),
+        ])
+        .areas(main);
+        draw_sidebar(frame, app, sidebar);
+        draw_list(frame, app, list);
+        draw_lyrics(frame, app, lyrics);
+    } else {
+        let [sidebar, list] =
+            Layout::horizontal([Constraint::Length(22), Constraint::Min(20)]).areas(main);
+        draw_sidebar(frame, app, sidebar);
+        draw_list(frame, app, list);
+    }
+    draw_now_playing(frame, app, now_playing);
+    draw_footer(frame, app, footer);
+
+    if app.show_help {
+        draw_help(frame);
+    }
+}
+
+/// A rounded panel; the focused one gets an accent border.
+fn panel(title: &str, focused: bool) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if focused { ACCENT } else { DIM }))
+        .title(Span::styled(format!(" {title} "), Style::new().bold()))
+}
+
+/// `225.4` → `"3:45"`.
+fn format_time(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Icon for each kind of row.
+fn icon(kind: &str) -> &'static str {
+    match kind {
+        "albums" => "◉",
+        "playlists" | "library-playlists" => "☰",
+        _ => "♪",
+    }
+}
+
+fn highlight() -> Style {
+    Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+}
+
+fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let entries = app.sidebar_entries();
+    let items: Vec<ListItem> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let symbol = match index {
+                0 => "⌕",
+                1 => "≡",
+                _ => "☰",
+            };
+            ListItem::new(format!("{symbol} {name}"))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(panel("Library", app.focus == Focus::Sidebar))
+        .highlight_style(highlight());
+    frame.render_stateful_widget(list, area, &mut app.sidebar);
+}
+
+fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
+    let title = format!("{} ({})", app.view.title, app.view.items.len());
+    let playing_id = app.state.item_id.clone();
+    let items: Vec<ListItem> =
+        app.view.items.iter().map(|track| list_row(track, &playing_id)).collect();
+    let list = List::new(items)
+        .block(panel(&title, app.focus == Focus::List))
+        .highlight_style(highlight());
+    frame.render_stateful_widget(list, area, &mut app.view.state);
+}
+
+/// One row: `♪ Title — Artist  3:45`. The playing song gets `▶` in accent.
+fn list_row<'a>(track: &'a Track, playing_id: &str) -> ListItem<'a> {
+    let playing = !playing_id.is_empty() && track.id == playing_id;
+    let mut spans = vec![
+        if playing {
+            Span::styled("▶ ", Style::new().fg(ACCENT))
+        } else {
+            Span::raw(format!("{} ", icon(&track.kind)))
+        },
+        Span::raw(track.title.as_str()),
+    ];
+    if !track.subtitle.is_empty() {
+        spans.push(Span::styled(format!(" — {}", track.subtitle), Style::new().fg(DIM)));
+    }
+    if track.duration > 0.0 {
+        spans
+            .push(Span::styled(format!("  {}", format_time(track.duration)), Style::new().fg(DIM)));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+fn draw_lyrics(frame: &mut Frame, app: &App, area: Rect) {
+    let block = panel("Lyrics", false);
+    let inner_height = block.inner(area).height as usize;
+
+    let message = |text: &str| {
+        Paragraph::new(Span::styled(text.to_string(), Style::new().fg(DIM)))
+            .alignment(Alignment::Center)
+            .block(panel("Lyrics", false))
+    };
+    let Some(lyrics) = &app.lyrics else {
+        let text = if app.lyrics_loading {
+            "Searching lyrics…"
+        } else if app.state.item_id.is_empty() {
+            "Nothing playing"
+        } else {
+            "No lyrics found"
+        };
+        frame.render_widget(message(text), area);
+        return;
+    };
+
+    let current = lyrics.current_line(app.position());
+    // Keep the current line in the middle of the panel.
+    let start = current.map_or(0, |index| index.saturating_sub(inner_height / 2));
+    let lines: Vec<Line> = lyrics
+        .lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(inner_height.max(1) * 2)
+        .map(|(index, line)| {
+            let style = if Some(index) == current {
+                Style::new().fg(ACCENT).bold()
+            } else if lyrics.synced {
+                Style::new().fg(DIM)
+            } else {
+                Style::new()
+            };
+            Line::styled(line.text.clone(), style)
+        })
+        .collect();
+    let title = if lyrics.synced { "Lyrics" } else { "Lyrics (not synced)" };
+    let paragraph = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
+        .block(panel(title, false));
+    frame.render_widget(paragraph, area);
+}
+
+fn draw_now_playing(frame: &mut Frame, app: &App, area: Rect) {
+    let block = panel("Now Playing", false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [info_row, progress_row] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+
+    // Problems first: they explain why nothing plays.
+    let problem = if let Some(error) = &app.connection_error {
+        Some(format!("Player not reachable: {error}"))
+    } else if !app.got_state {
+        Some("Starting the player…".to_string())
+    } else if !app.state.ready {
+        Some("Loading Apple Music…".to_string())
+    } else if !app.state.authorized {
+        Some("Not signed in. Quit with q, run `riff login`, then start riff again.".to_string())
+    } else {
+        None
+    };
+    if let Some(text) = problem {
+        frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(ACCENT))), info_row);
+        return;
+    }
+
+    let state = &app.state;
+    let [song_area, flags_area] =
+        Layout::horizontal([Constraint::Min(10), Constraint::Length(34)]).areas(info_row);
+
+    let song = if state.title.is_empty() {
+        Line::styled("Nothing playing — press / to search", Style::new().fg(DIM))
+    } else {
+        let mut details = vec![state.artist.as_str(), state.album.as_str()];
+        details.retain(|part| !part.is_empty());
+        Line::from(vec![
+            Span::styled(if state.playing { "▶ " } else { "⏸ " }, Style::new().fg(ACCENT)),
+            Span::styled(state.title.as_str(), Style::new().bold()),
+            Span::styled(format!(" — {}", details.join(" · ")), Style::new().fg(DIM)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(song), song_area);
+
+    let on_off = |active: bool| Style::new().fg(if active { ACCENT } else { DIM });
+    let repeat = match state.repeat {
+        1 => "repeat one",
+        2 => "repeat all",
+        _ => "repeat off",
+    };
+    let flags = Line::from(vec![
+        Span::raw(format!("vol {:>3}%  ", (state.volume * 100.0).round() as u32)),
+        Span::styled("shuffle", on_off(state.shuffle)),
+        Span::raw("  "),
+        Span::styled(repeat, on_off(state.repeat != 0)),
+    ])
+    .alignment(Alignment::Right);
+    frame.render_widget(Paragraph::new(flags), flags_area);
+
+    let position = app.position();
+    let ratio =
+        if state.duration > 0.0 { (position / state.duration).clamp(0.0, 1.0) } else { 0.0 };
+    let gauge = LineGauge::default()
+        .ratio(ratio)
+        .label(format!("{} / {}", format_time(position), format_time(state.duration)))
+        .filled_style(Style::new().fg(ACCENT))
+        .unfilled_style(Style::new().fg(DIM));
+    frame.render_widget(gauge, progress_row);
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let line = if let Some(input) = &app.input {
+        Line::from(vec![
+            Span::styled(" Search: ", Style::new().fg(ACCENT).bold()),
+            Span::raw(input.as_str()),
+            Span::styled("█", Style::new().fg(ACCENT)),
+            Span::styled("   Enter search · Esc cancel", Style::new().fg(DIM)),
+        ])
+    } else if let Some(status) = app.status() {
+        Line::styled(format!(" {status}"), Style::new().fg(Color::Yellow))
+    } else {
+        Line::styled(
+            " space play/pause · n/p next/prev · ←/→ seek · +/- volume · / search · ? help · q quit · d detach",
+            Style::new().fg(DIM),
+        )
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+/// All key bindings, shown with `?`.
+const HELP: &[(&str, &str)] = &[
+    ("space", "play / pause"),
+    ("n / p", "next / previous song"),
+    ("← / →", "seek 10 s back / forward"),
+    ("+ / -", "volume up / down"),
+    ("s", "shuffle on / off"),
+    ("r", "repeat: off → all → one"),
+    ("/", "search Apple Music"),
+    ("j / k  ↓ / ↑", "move down / up"),
+    ("g / G", "go to top / bottom"),
+    ("Enter / l", "open or play the selection"),
+    ("h / Esc", "go back"),
+    ("Tab", "switch panel"),
+    ("u", "refresh playlists and list"),
+    ("q", "quit and stop the music"),
+    ("d", "quit but keep the music playing"),
+];
+
+fn draw_help(frame: &mut Frame) {
+    let area = frame.area();
+    let width = 52.min(area.width);
+    let height = (HELP.len() as u16 + 4).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let mut lines: Vec<Line> = HELP
+        .iter()
+        .map(|(key, action)| {
+            Line::from(vec![
+                Span::styled(format!("{key:>14}  "), Style::new().fg(ACCENT).bold()),
+                Span::raw(*action),
+            ])
+        })
+        .collect();
+    lines.push(
+        Line::styled("press any key to close", Style::new().fg(DIM)).alignment(Alignment::Center),
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(panel("Keys", true)), popup);
+}

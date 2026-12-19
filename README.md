@@ -1,0 +1,130 @@
+# riff
+
+Apple Music in your terminal: play, pause, search, playlists, queue and synced lyrics.
+
+```
+┌ Library ───────────┐┌ Search: arijit (30) ─────────────┐┌ Lyrics ─────────────┐
+│ ⌕ Search           ││ ♪ Gehra Hua — Arijit Singh  4:12 ││    previous line    │
+│ ≡ Queue            ││ ♪ Tum Hi Ho — Arijit Singh  4:22 ││  ▸ current line ◂   │
+│ ☰ My Playlist      ││ ◉ Aashiqui 2 — Mithoon           ││    next line        │
+└────────────────────┘└──────────────────────────────────┘└─────────────────────┘
+┌ Now Playing ───────────────────────────────────────────────────────────────────┐
+│ ▶ Tum Hi Ho — Arijit Singh · Aashiqui 2              vol  80%  shuffle  repeat │
+│ 1:23 / 4:22 ━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────── │
+└────────────────────────────────────────────────────────────────────────────────┘
+```
+
+## How it works
+
+Apple Music songs are DRM protected, so no terminal program can decode them directly.
+riff keeps a **hidden browser window** on music.apple.com (Apple's own MusicKit
+player plays the sound there) and remote-controls it.
+
+**Light mode:** instead of Apple's heavy web app, the window shows a tiny page
+(`music.apple.com/robots.txt`) with only the MusicKit player loaded into it. The web
+app opens just once (and about every 70 days) to read Apple's web token, which is
+saved in `~/.local/share/riff/token.json`.
+
+```
+riff (Rust TUI) ──Chrome DevTools Protocol──▶ hidden Brave window ──▶ Apple Music
+      │                                (music.apple.com/robots.txt + MusicKit JS)
+      ├──▶ LRCLIB (free synced lyrics)
+      └──▶ MPRIS (media keys, Noctalia bar, playerctl)
+```
+
+- Free: no Apple Developer account, no Cider. You need an Apple Music subscription.
+- The browser uses its **own profile** (`~/.local/share/riff/browser`), separate from
+  your normal Brave.
+- Hyprland rule (in `~/.config/hypr/hyprland.lua`) moves the window class
+  `riff-player` to the hidden workspace `special:riff`.
+
+## Usage
+
+```sh
+riff login    # first time: sign in to Apple Music in the window, then close it
+riff          # open the player
+riff stop     # stop music that keeps playing after `d`
+riff status   # print what is playing
+```
+
+### Keys (press `?` inside riff)
+
+| key            | action                             |
+|----------------|------------------------------------|
+| `space`        | play / pause                       |
+| `n` / `p`      | next / previous                    |
+| `←` / `→`      | seek 10 s                          |
+| `+` / `-`      | volume                             |
+| `s` / `r`      | shuffle / repeat (off → all → one) |
+| `/`            | search                             |
+| `j` `k` `g` `G`| move, top, bottom                  |
+| `Enter` / `l`  | open or play                       |
+| `h` / `Esc`    | back                               |
+| `Tab`          | switch panel                       |
+| `u`            | refresh                            |
+| `q`            | quit and stop music                |
+| `d`            | quit, keep music playing (detach)  |
+
+## Code map
+
+Each file starts with a comment that explains it. Read them in this order:
+
+```
+src/
+├── main.rs     command line + main loop (keys, events, redraw)
+├── config.rs   port 9333, paths, window class, browser list   ← easy settings
+├── browser.rs  start / find / stop the hidden browser, Widevine setup
+├── cdp.rs      tiny DevTools Protocol client (WebSocket + JSON)
+├── player.rs   light-mode start-up + every Apple Music command (MusicKit JS)
+├── token.rs    saved Apple Music web token
+├── lyrics.rs   LRCLIB lookup + LRC parser (with tests)
+├── mpris.rs    media keys / bar integration
+├── app.rs      app state, what each key does
+└── ui.rs       drawing; colors at the top (ACCENT, DIM)  ← easy restyle
+```
+
+### Common changes
+
+| I want to…                    | change                                               |
+|-------------------------------|------------------------------------------------------|
+| change a key                  | `on_key` in `src/app.rs` (and the `HELP` list in `src/ui.rs`) |
+| change colors                 | `ACCENT` / `DIM` in `src/ui.rs`                      |
+| seek / volume step            | `SEEK_STEP` / `VOLUME_STEP` in `src/app.rs`          |
+| add a MusicKit feature        | copy a function in `src/player.rs`                   |
+| use another browser           | `RIFF_BROWSER=/path/to/chrome riff`                  |
+| try JavaScript in the player  | `riff eval "MusicKit.getInstance().volume"`          |
+
+## Build
+
+```sh
+cargo build --release
+install -m755 target/release/riff ~/.local/bin/riff
+cargo test    # lyrics parser tests
+cargo fmt     # format (settings in rustfmt.toml)
+```
+
+Dependencies (all Rust crates, pulled by cargo): ratatui + crossterm (TUI), tokio (async),
+tokio-tungstenite (WebSocket), reqwest (HTTP), serde/serde_json, mpris-server (D-Bus), dirs, anyhow.
+At runtime: Brave, Chrome or Chromium.
+
+## Memory use
+
+Measured as PSS while playing:
+
+| mode                         | RAM        |
+|------------------------------|------------|
+| full web app (old)           | ~990 MB    |
+| light mode (now)             | ~550–570 MB |
+
+What is left is mostly Brave itself (~200 MB) and its audio/network/DRM helper
+processes. riff's own TUI uses a few MB.
+
+## Troubleshooting
+
+- **"Not signed in"**: quit with `q`, run `riff login`, sign in, close the window.
+- **Player won't start after a long time**: `rm ~/.local/share/riff/token.json` and
+  start riff again (it fetches a fresh web token).
+- **No sound**: run `riff login`, play a song in the window; if Brave asks to enable
+  Widevine, allow it.
+- **Window visible**: check the `riff-player-hidden` rule in `hyprland.lua`.
+- **Debug**: `riff status`, `riff eval "location.href"`.

@@ -1,0 +1,182 @@
+//! riff — Apple Music in your terminal.
+//!
+//! Module map (read them in this order):
+//!
+//! | file         | job                                                    |
+//! |--------------|--------------------------------------------------------|
+//! | `main.rs`    | command line (`riff`, `login`, `stop`, `status`), main loop |
+//! | `config.rs`  | ports, paths, window class                             |
+//! | `browser.rs` | start / find / stop the hidden browser                 |
+//! | `cdp.rs`     | talk to the browser (Chrome DevTools Protocol)         |
+//! | `player.rs`  | light-mode start-up + Apple Music commands (MusicKit JS) |
+//! | `token.rs`   | saved Apple Music web token                            |
+//! | `lyrics.rs`  | synced lyrics from LRCLIB                              |
+//! | `mpris.rs`   | media keys / bar integration                           |
+//! | `app.rs`     | state + keyboard handling                              |
+//! | `ui.rs`      | drawing the screen                                     |
+
+mod app;
+mod browser;
+mod cdp;
+mod config;
+mod lyrics;
+mod mpris;
+mod player;
+mod token;
+mod ui;
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Result, bail};
+use futures_util::StreamExt;
+use ratatui::crossterm::event::{Event, EventStream};
+use tokio::sync::mpsc;
+
+use crate::{
+    app::{App, AppEvent, Quit},
+    player::Player,
+};
+
+const HELP: &str = "\
+riff — Apple Music in your terminal
+
+USAGE:
+    riff            open the player
+    riff login      sign in to Apple Music (first time only)
+    riff stop       stop music that keeps playing after `d` (detach)
+    riff status     print what is playing (starts the player if needed)
+    riff --help     show this text
+    riff --version  show the version
+
+Inside riff press ? for all keys.
+";
+
+/// How often the player state is read from the browser.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the screen redraws (smooth progress bar and lyrics).
+const REDRAW_INTERVAL: Duration = Duration::from_millis(250);
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => run_tui().await,
+        Some("login") => login().await,
+        Some("stop") => {
+            browser::close(&http_client()?).await?;
+            println!("Player stopped.");
+            Ok(())
+        }
+        Some("status") => {
+            let state = Player::new(http_client()?).state().await?;
+            println!("{state:#?}");
+            Ok(())
+        }
+        // Developer tool: run JavaScript in the player page, e.g. `riff eval "document.title"`.
+        Some("eval") => {
+            let code = args[1..].join(" ");
+            let value = Player::new(http_client()?).eval(&code).await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+        Some("-h" | "--help" | "help") => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Some("-V" | "--version") => {
+            println!("riff {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(other) => bail!("unknown command `{other}` (see `riff --help`)"),
+    }
+}
+
+/// HTTP client shared by browser control and lyrics.
+fn http_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("riff/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
+/// `riff login`: opens a visible window of riff's private browser profile.
+async fn login() -> Result<()> {
+    let http = http_client()?;
+    if browser::is_running(&http).await {
+        println!("Stopping the background player first…");
+        browser::close(&http).await?;
+    }
+    browser::prepare_profile()?;
+    println!("A browser window opens now.");
+    println!("1. Click \"Sign In\" and log in with your Apple ID.");
+    println!("2. Play any song for a second to check that sound works.");
+    println!("3. Close the window. Then run `riff`.");
+    tokio::task::spawn_blocking(browser::run_login).await??;
+    println!("Login window closed. Start the player with `riff`.");
+    Ok(())
+}
+
+/// `riff`: the terminal player.
+async fn run_tui() -> Result<()> {
+    let http = http_client()?;
+    let player = Arc::new(Player::new(http.clone()));
+    let (events_tx, mut events) = mpsc::unbounded_channel::<AppEvent>();
+    let mpris = mpris::spawn(events_tx.clone());
+
+    // Background task: read the player state twice per second.
+    // The first call also starts the hidden browser if it is not running.
+    let poller = {
+        let (player, events_tx) = (player.clone(), events_tx.clone());
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(POLL_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let state = player.state().await.map_err(|e| format!("{e:#}"));
+                if events_tx.send(AppEvent::State(state)).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    let mut app = App::new(player, http.clone(), events_tx, mpris);
+    // `ratatui::init` switches the terminal to full-screen mode and restores it on a panic.
+    let mut terminal = ratatui::init();
+    let mut keys = EventStream::new();
+    let mut redraw = tokio::time::interval(REDRAW_INTERVAL);
+
+    let result: Result<Quit> = loop {
+        if let Err(error) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
+            break Err(error.into());
+        }
+        if let Some(quit) = app.quit {
+            break Ok(quit);
+        }
+        tokio::select! {
+            key = keys.next() => match key {
+                Some(Ok(Event::Key(key))) => app.on_key(key),
+                Some(Ok(_)) => {} // Resize etc.: just redraw.
+                Some(Err(error)) => break Err(error.into()),
+                None => break Ok(Quit::Stop),
+            },
+            Some(event) = events.recv() => app.on_event(event),
+            _ = redraw.tick() => {}
+        }
+    };
+
+    ratatui::restore();
+    poller.abort();
+
+    match result? {
+        Quit::Stop => {
+            println!("Stopping the player…");
+            browser::close(&http).await?;
+        }
+        Quit::Detach => {
+            println!("riff closed; the music keeps playing.");
+            println!("Run `riff` to take control again, or `riff stop` to stop it.");
+        }
+    }
+    Ok(())
+}

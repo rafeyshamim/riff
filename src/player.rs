@@ -1,0 +1,482 @@
+//! Apple Music controls, built on MusicKit JS inside the hidden browser.
+//!
+//! Start-up ("light mode", see `config::LIGHT_URL`):
+//!
+//! ```text
+//! no saved web token? ──▶ open music.apple.com once, read its token, save it,
+//!                         restart the browser (frees the web app's memory)
+//! then ──▶ open music.apple.com/robots.txt ──▶ load MusicKit JS ──▶ configure it
+//!          with the web token + your login cookie (`media-user-token`)
+//! ```
+//!
+//! After that, each Rust function below sends a small piece of JavaScript that
+//! calls the MusicKit instance (`MusicKit.getInstance()`).
+//! To add a feature, find the MusicKit call you need and copy one of these.
+//!
+//! Useful MusicKit values:
+//! - `m.isPlaying`, `m.nowPlayingItem`, `m.currentPlaybackTime` (seconds)
+//! - `m.volume` (0.0–1.0), `m.shuffleMode` (0 off, 1 on), `m.repeatMode` (0 off, 1 one, 2 all)
+//! - `m.api.music(path, params)` calls the Apple Music web API with your login.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use crate::{
+    browser,
+    cdp::Cdp,
+    config::{LIGHT_URL, MUSIC_URL, MUSICKIT_JS},
+    token::{self, WebToken},
+};
+
+/// Snapshot of the player, refreshed about twice per second.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlayerState {
+    /// MusicKit has loaded in the page.
+    pub ready: bool,
+    /// You are signed in to Apple Music.
+    pub authorized: bool,
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Position and length of the current song, in seconds.
+    pub position: f64,
+    pub duration: f64,
+    /// 0.0 to 1.0.
+    pub volume: f64,
+    pub shuffle: bool,
+    /// 0 = off, 1 = repeat one, 2 = repeat all.
+    pub repeat: u8,
+    /// Apple Music id of the current song ("" when nothing is loaded).
+    pub item_id: String,
+}
+
+/// One row in a list: a song, album or playlist.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Track {
+    pub id: String,
+    /// What this is: `songs`, `albums`, `playlists` (search results),
+    /// `library-playlists` (yours), `track` (inside an album/playlist) or `queue`.
+    pub kind: String,
+    pub title: String,
+    /// Artist, or the playlist's curator.
+    pub subtitle: String,
+    /// Length in seconds (0 for albums and playlists).
+    pub duration: f64,
+}
+
+// ─── JavaScript helpers ──────────────────────────────────────────────────────
+
+/// Wraps `body` in an async function where `m` is the MusicKit instance.
+fn with_musickit(body: &str) -> String {
+    format!(
+        "(async () => {{
+            const m = window.MusicKit && MusicKit.getInstance && MusicKit.getInstance();
+            if (!m) throw new Error('Apple Music is still loading');
+            {HELPERS}
+            {body}
+        }})()"
+    )
+}
+
+/// JavaScript helpers available inside every [`with_musickit`] body:
+/// - `toTrack(x, kind)` turns an Apple Music API object into a [`Track`].
+/// - `fetchAll(path, params)` follows `next` links (up to 10 pages).
+const HELPERS: &str = r#"
+    const toTrack = (x, kind) => {
+        const a = x.attributes || {};
+        return {
+            id: String(x.id),
+            kind,
+            title: a.name || '',
+            subtitle: a.artistName || a.curatorName || '',
+            duration: (a.durationInMillis || 0) / 1000,
+        };
+    };
+    const fetchAll = async (path, params) => {
+        const out = [];
+        let r = await m.api.music(path, params);
+        for (let page = 0; ; page++) {
+            const d = r.data || {};
+            out.push(...(d.data || []));
+            if (!d.next || page >= 9) break;
+            try { r = await m.api.music(d.next); } catch (e) { break; }
+        }
+        return out;
+    };
+"#;
+
+/// Turns a Rust value into a safe JavaScript literal (quotes, escapes).
+fn js<T: serde::Serialize>(value: T) -> String {
+    serde_json::to_string(&value).unwrap_or_else(|_| "null".into())
+}
+
+/// For container kinds: (setQueue key, API path for its tracks).
+/// The path is later passed through [`js`], so any id is safely escaped.
+fn container_info(kind: &str, id: &str) -> Option<(&'static str, String)> {
+    match kind {
+        "albums" => Some(("album", format!("/v1/catalog/{{{{storefrontId}}}}/albums/{id}/tracks"))),
+        "playlists" => {
+            Some(("playlist", format!("/v1/catalog/{{{{storefrontId}}}}/playlists/{id}/tracks")))
+        }
+        "library-playlists" => Some(("playlist", format!("/v1/me/library/playlists/{id}/tracks"))),
+        _ => None,
+    }
+}
+
+/// Reads the web token from a page where MusicKit runs (`null` if not there yet).
+const READ_TOKEN_JS: &str = r#"(() => {
+    let m;
+    try { m = window.MusicKit && MusicKit.getInstance(); } catch (e) {}
+    const token = m && m.developerToken;
+    if (!token) return null;
+    // A JWT is header.payload.signature; the payload is base64url JSON with `exp`.
+    const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = part + '='.repeat((4 - part.length % 4) % 4);
+    return { token, exp: JSON.parse(atob(padded)).exp || 0 };
+})()"#;
+
+/// Loads MusicKit into the light page and signs in with your login cookie.
+/// Does nothing when it already ran in this page (`window.__riff`).
+fn light_setup_js(token: &WebToken) -> String {
+    format!(
+        "(async () => {{
+            if (window.__riff) return true;
+            if (!window.MusicKit) {{
+                await new Promise((resolve, reject) => {{
+                    const script = document.createElement('script');
+                    script.src = {src};
+                    script.onload = resolve;
+                    script.onerror = () => reject(new Error('could not download MusicKit JS'));
+                    document.head.appendChild(script);
+                }});
+            }}
+            const m = await MusicKit.configure({{
+                developerToken: {token},
+                app: {{ name: 'riff', build: {version} }},
+            }});
+            // Set by Apple when you sign in with `riff login`.
+            const cookie = document.cookie.match(/(?:^|; )media-user-token=([^;]*)/);
+            if (cookie) m.musicUserToken = decodeURIComponent(cookie[1]);
+            window.__riff = true;
+            return m.isAuthorized;
+        }})()",
+        src = js(MUSICKIT_JS),
+        token = js(&token.token),
+        version = js(env!("CARGO_PKG_VERSION")),
+    )
+}
+
+/// Polls `condition` (JavaScript returning true/false) until it is true.
+async fn wait_for(cdp: &Cdp, condition: &str, timeout: Duration, what: &str) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        // Errors are normal while a page is navigating; just try again.
+        if cdp.eval(condition).await.ok() == Some(Value::Bool(true)) {
+            return Ok(());
+        }
+        if started.elapsed() > timeout {
+            bail!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+// ─── The player ──────────────────────────────────────────────────────────────
+
+/// Remote control for the hidden browser. Cheap to share (`Arc<Player>`).
+pub struct Player {
+    http: reqwest::Client,
+    /// Current connection. Re-opened automatically when the browser restarts.
+    cdp: Mutex<Option<Arc<Cdp>>>,
+}
+
+impl Player {
+    pub fn new(http: reqwest::Client) -> Self {
+        Self { http, cdp: Mutex::new(None) }
+    }
+
+    /// Returns a live, ready connection, starting the browser first if needed.
+    async fn connection(&self) -> Result<Arc<Cdp>> {
+        let mut current = self.cdp.lock().await;
+        if let Some(cdp) = current.as_ref().filter(|cdp| !cdp.is_closed()) {
+            return Ok(cdp.clone());
+        }
+        *current = None;
+        let cdp = Arc::new(self.start().await?);
+        *current = Some(cdp.clone());
+        Ok(cdp)
+    }
+
+    /// Forgets the connection; the next call runs [`Player::start`] again.
+    async fn reset(&self) {
+        *self.cdp.lock().await = None;
+    }
+
+    /// Opens a connection to the music page of the running browser.
+    async fn connect_page(&self) -> Result<Cdp> {
+        let ws_url = browser::page_ws_url(&self.http).await?;
+        Cdp::connect(&ws_url).await
+    }
+
+    /// Starts (or finds) the browser and gets the light page ready to play.
+    async fn start(&self) -> Result<Cdp> {
+        let token = match token::load() {
+            Some(token) => token,
+            None => self.fetch_web_token().await?,
+        };
+        browser::ensure_running(&self.http, LIGHT_URL).await?;
+        let cdp = self.connect_page().await?;
+
+        let on_light_page =
+            format!("location.href === {} && document.readyState === 'complete'", js(LIGHT_URL));
+        if cdp.eval(&on_light_page).await.ok() != Some(Value::Bool(true)) {
+            cdp.eval(&format!("location.href = {}; true", js(LIGHT_URL))).await.ok();
+            wait_for(&cdp, &on_light_page, Duration::from_secs(20), "the player page").await?;
+        }
+        if let Err(error) = cdp.eval(&light_setup_js(&token)).await {
+            // Maybe Apple rejected the token: fetch a fresh one next time.
+            token::clear();
+            bail!("could not start MusicKit: {error}");
+        }
+        Ok(cdp)
+    }
+
+    /// Reads a fresh web token from Apple's full web app and saves it.
+    /// Afterwards the browser is closed, so the web app's memory is freed;
+    /// [`Player::start`] then reopens it in light mode.
+    async fn fetch_web_token(&self) -> Result<WebToken> {
+        browser::ensure_running(&self.http, MUSIC_URL).await?;
+        let cdp = self.connect_page().await?;
+        let started = Instant::now();
+        let mut opened_web_app = false;
+        let token = loop {
+            let value = cdp.eval(READ_TOKEN_JS).await.unwrap_or(Value::Null);
+            if let Ok(found) = serde_json::from_value::<WebToken>(value)
+                && token::is_fresh(&found)
+            {
+                break found;
+            }
+            // Not the web app (or an old token): open the web app once.
+            if !opened_web_app && started.elapsed() > Duration::from_secs(3) {
+                cdp.eval(&format!("location.href = {}; true", js(MUSIC_URL))).await.ok();
+                opened_web_app = true;
+            }
+            if started.elapsed() > Duration::from_secs(45) {
+                bail!("could not get a web token from music.apple.com (check your internet)");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        token::save(&token)?;
+        drop(cdp);
+        browser::close(&self.http).await?;
+        Ok(token)
+    }
+
+    /// Runs raw JavaScript in the page (also used by `riff eval` for debugging).
+    pub async fn eval(&self, code: &str) -> Result<Value> {
+        self.connection().await?.eval(code).await
+    }
+
+    /// Runs `body` with MusicKit (`m`) and decodes the returned value.
+    async fn run<T: DeserializeOwned>(&self, body: &str) -> Result<T> {
+        let value = self.eval(&with_musickit(body)).await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Runs `body` with MusicKit and ignores what it returns.
+    async fn exec(&self, body: &str) -> Result<()> {
+        self.eval(&with_musickit(body)).await.map(drop)
+    }
+
+    // ── State ────────────────────────────────────────────────────────────────
+
+    /// Reads the current [`PlayerState`]. Returns `ready: false` (and prepares
+    /// the page again) if MusicKit is missing, for example after a page reload.
+    pub async fn state(&self) -> Result<PlayerState> {
+        let state: PlayerState = self.read_state().await?;
+        if !state.ready {
+            // The page was reloaded and lost MusicKit: set it up again next time.
+            self.reset().await;
+        }
+        Ok(state)
+    }
+
+    async fn read_state(&self) -> Result<PlayerState> {
+        let value = self
+            .eval(
+                r#"(() => {
+                    let m;
+                    try { m = window.MusicKit && MusicKit.getInstance(); } catch (e) {}
+                    if (!m) return { ready: false };
+                    const it = m.nowPlayingItem;
+                    const a = (it && it.attributes) || {};
+                    return {
+                        ready: true,
+                        authorized: !!m.isAuthorized,
+                        playing: !!m.isPlaying,
+                        title: a.name || (it && it.title) || '',
+                        artist: a.artistName || (it && it.artistName) || '',
+                        album: a.albumName || (it && it.albumName) || '',
+                        position: m.currentPlaybackTime || 0,
+                        duration: m.currentPlaybackDuration || (a.durationInMillis || 0) / 1000,
+                        volume: typeof m.volume === 'number' ? m.volume : 1,
+                        shuffle: m.shuffleMode === 1,
+                        repeat: m.repeatMode || 0,
+                        itemId: it ? String(it.id) : '',
+                    };
+                })()"#,
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    // ── Playback controls ────────────────────────────────────────────────────
+
+    pub async fn toggle_play(&self) -> Result<()> {
+        self.exec("if (m.isPlaying) { await m.pause(); } else { await m.play(); }").await
+    }
+
+    pub async fn play(&self) -> Result<()> {
+        self.exec("await m.play();").await
+    }
+
+    pub async fn pause(&self) -> Result<()> {
+        self.exec("await m.pause();").await
+    }
+
+    pub async fn next(&self) -> Result<()> {
+        self.exec("await m.skipToNextItem();").await
+    }
+
+    pub async fn previous(&self) -> Result<()> {
+        self.exec("await m.skipToPreviousItem();").await
+    }
+
+    /// Jumps `seconds` forward (positive) or back (negative).
+    pub async fn seek_by(&self, seconds: f64) -> Result<()> {
+        self.exec(&format!(
+            "await m.seekToTime(Math.max(0, (m.currentPlaybackTime || 0) + {seconds}));"
+        ))
+        .await
+    }
+
+    /// Sets the volume, 0.0 to 1.0.
+    pub async fn set_volume(&self, volume: f64) -> Result<()> {
+        let volume = volume.clamp(0.0, 1.0);
+        self.exec(&format!("m.volume = {volume};")).await
+    }
+
+    pub async fn toggle_shuffle(&self) -> Result<()> {
+        self.exec("m.shuffleMode = m.shuffleMode === 1 ? 0 : 1;").await
+    }
+
+    /// Cycles repeat: off → all → one → off.
+    pub async fn cycle_repeat(&self) -> Result<()> {
+        self.exec("m.repeatMode = ({ 0: 2, 2: 1, 1: 0 })[m.repeatMode || 0];").await
+    }
+
+    // ── Starting music ───────────────────────────────────────────────────────
+
+    /// Plays one song from the catalog (search results).
+    pub async fn play_song(&self, id: &str) -> Result<()> {
+        self.exec(&format!(
+            "await m.setQueue({{ song: {}, startPlaying: true }});
+             if (!m.isPlaying) await m.play();",
+            js(id)
+        ))
+        .await
+    }
+
+    /// Plays an album or playlist, starting at track number `start` (0 = first).
+    pub async fn play_container(&self, kind: &str, id: &str, start: usize) -> Result<()> {
+        let Some((key, _)) = container_info(kind, id) else {
+            bail!("cannot play a `{kind}` as a list");
+        };
+        self.exec(&format!(
+            "await m.setQueue({{ {key}: {}, startWith: {start}, startPlaying: true }});
+             if (!m.isPlaying) await m.play();",
+            js(id)
+        ))
+        .await
+    }
+
+    /// Jumps to a song that is already in the queue.
+    pub async fn play_queue_index(&self, index: usize) -> Result<()> {
+        self.exec(&format!("await m.changeToMediaAtIndex({index});")).await
+    }
+
+    // ── Browsing ─────────────────────────────────────────────────────────────
+
+    /// Searches the Apple Music catalog: songs first, then albums and playlists.
+    pub async fn search(&self, term: &str) -> Result<Vec<Track>> {
+        self.run(&format!(
+            "const r = await m.api.music('/v1/catalog/{{{{storefrontId}}}}/search', {{
+                 term: {}, types: 'songs,albums,playlists', limit: 20,
+             }});
+             const res = (r.data && r.data.results) || {{}};
+             const out = [];
+             for (const kind of ['songs', 'albums', 'playlists']) {{
+                 for (const x of (res[kind] && res[kind].data) || []) out.push(toTrack(x, kind));
+             }}
+             return out;",
+            js(term)
+        ))
+        .await
+    }
+
+    /// Your own playlists from your Apple Music library.
+    pub async fn library_playlists(&self) -> Result<Vec<Track>> {
+        self.run(
+            "const items = await fetchAll('/v1/me/library/playlists', { limit: 100 });
+             return items.map(x => toTrack(x, 'library-playlists'));",
+        )
+        .await
+    }
+
+    /// Songs inside an album or playlist (`kind` as in [`Track::kind`]).
+    pub async fn tracks_of(&self, kind: &str, id: &str) -> Result<Vec<Track>> {
+        let Some((_, path)) = container_info(kind, id) else {
+            bail!("a `{kind}` has no track list");
+        };
+        self.run(&format!(
+            "try {{
+                 const items = await fetchAll({}, {{ limit: 100 }});
+                 return items.map(x => toTrack(x, 'track'));
+             }} catch (e) {{
+                 // Empty playlists answer with 404.
+                 if (e && (e.status === 404 || /not found|404/i.test(String(e.message || e)))) return [];
+                 throw e;
+             }}",
+            js(&path)
+        ))
+        .await
+    }
+
+    /// What will play next (up to 500 songs).
+    pub async fn queue(&self) -> Result<Vec<Track>> {
+        self.run(
+            "const items = (m.queue && m.queue.items) || [];
+             return items.slice(0, 500).map(it => {
+                 const a = it.attributes || {};
+                 return {
+                     id: String(it.id),
+                     kind: 'queue',
+                     title: a.name || it.title || '',
+                     subtitle: a.artistName || it.artistName || '',
+                     duration: (a.durationInMillis || it.playbackDuration || 0) / 1000,
+                 };
+             });",
+        )
+        .await
+    }
+}
