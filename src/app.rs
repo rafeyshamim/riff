@@ -714,12 +714,12 @@ impl App {
         self.connection_error = None;
         self.state = state;
         self.state_at = Instant::now();
-        // The chosen song plays now: the message is done.
+        // The chosen song plays now (or the song changed, which a play request
+        // causes; titles in lists can differ slightly): the message is done.
         if self.starting.is_some()
             && self.state.playing
             && self.state.position > 0.0
-            && (self.state.title == self.starting_title
-                || (song_changed && self.starting_title.is_empty()))
+            && (self.state.title == self.starting_title || song_changed)
         {
             self.starting = None;
         }
@@ -1182,7 +1182,10 @@ impl App {
                 self.command(move |p| async move { p.play_queue_index(index).await })
             }
             ListSource::Container { kind, id } => {
-                self.command(move |p| async move { p.play_container(&kind, &id, index).await })
+                let ids: Vec<String> = self.view.items.iter().map(|t| t.id.clone()).collect();
+                self.command(
+                    move |p| async move { p.play_container(&kind, &id, index, &ids).await },
+                )
             }
             ListSource::Recent => {
                 let ids: Vec<String> = self.view.items.iter().map(|t| t.id.clone()).collect();

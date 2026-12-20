@@ -62,6 +62,9 @@ pub enum Request {
         kind: String,
         id: String,
         start: usize,
+        /// The song ids of the list as riff shows it (picks the right song).
+        #[serde(default)]
+        ids: Vec<String>,
     },
     PlayQueueIndex {
         index: usize,

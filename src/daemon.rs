@@ -382,8 +382,8 @@ async fn handle(context: &Shared, request: Request) -> Result<Value> {
         Request::SetRepeat { mode } => null(player.set_repeat(mode).await)?,
         Request::PlaySong { id } => null(player.play_song(&id).await)?,
         Request::PlaySongs { ids, start } => null(player.play_songs(&ids, start).await)?,
-        Request::PlayContainer { kind, id, start } => {
-            null(player.play_container(&kind, &id, start).await)?
+        Request::PlayContainer { kind, id, start, ids } => {
+            null(player.play_container(&kind, &id, start, &ids).await)?
         }
         Request::PlayQueueIndex { index } => null(player.play_queue_index(index).await)?,
         Request::Search { term, limit } => {

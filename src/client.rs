@@ -248,8 +248,16 @@ impl Remote {
     pub async fn play_songs(&self, ids: &[String], start: usize) -> Result<()> {
         self.command(Request::PlaySongs { ids: ids.to_vec(), start }).await
     }
-    pub async fn play_container(&self, kind: &str, id: &str, start: usize) -> Result<()> {
-        self.command(Request::PlayContainer { kind: kind.into(), id: id.into(), start }).await
+    pub async fn play_container(
+        &self,
+        kind: &str,
+        id: &str,
+        start: usize,
+        ids: &[String],
+    ) -> Result<()> {
+        let request =
+            Request::PlayContainer { kind: kind.into(), id: id.into(), start, ids: ids.to_vec() };
+        self.command(request).await
     }
     pub async fn play_queue_index(&self, index: usize) -> Result<()> {
         self.command(Request::PlayQueueIndex { index }).await

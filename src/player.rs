@@ -261,6 +261,41 @@ fn light_setup_js(token: &WebToken) -> String {
 }
 
 /// Polls `condition` (JavaScript returning true/false) until it is true.
+/// JavaScript that plays song number `start` of `ids` (the list riff shows).
+///
+/// MusicKit leaves out songs that cannot be played (not in your country,
+/// removed) and loads only part of a long playlist, so "number `start`" in
+/// MusicKit's queue can be another song. So the queue is built from the song
+/// ids, and the chosen song is then found in it by id. If that fails (one
+/// catalog id that Apple does not know makes the whole list fail), the album or
+/// playlist itself (`container`) is queued instead and searched the same way.
+fn play_picked_js(ids: &[String], start: usize, container: Option<(&str, &str)>) -> String {
+    let want = ids.get(start).cloned().unwrap_or_default();
+    let fallback = match container {
+        Some((key, id)) => {
+            format!("await m.setQueue({{ {key}: {}, startPlaying: false }});", js(id))
+        }
+        None => "throw e;".to_string(),
+    };
+    format!(
+        "const ids = {ids}, want = {want}, start = {start};
+         const same = (it) => !!it && (String(it.id) === want
+             || String((it.attributes && it.attributes.playParams && it.attributes.playParams.catalogId) || '') === want
+             || String((it.attributes && it.attributes.playParams && it.attributes.playParams.id) || '') === want);
+         try {{
+             if (!ids.length) throw new Error('empty list');
+             await m.setQueue({{ songs: ids, startWith: start, startPlaying: false }});
+         }} catch (e) {{ {fallback} }}
+         const items = (m.queue && m.queue.items) || [];
+         let index = want ? items.findIndex(same) : start;
+         if (index < 0) throw new Error('this song cannot be played (not available in your country, or removed from Apple Music)');
+         if (m.nowPlayingItemIndex !== index) await m.changeToMediaAtIndex(index);
+         if (!m.isPlaying) await m.play();",
+        ids = js(ids),
+        want = js(&want),
+    )
+}
+
 /// Waits until the web app on `cdp` gave out a web token, then (with a login)
 /// until it signed in and renewed the login cookie. Times out after ~1 minute.
 async fn read_fresh_token(cdp: &Page) -> Result<WebToken> {
@@ -632,26 +667,22 @@ impl Player {
     }
 
     /// Plays an album or playlist, starting at track number `start` (0 = first).
-    pub async fn play_container(&self, kind: &str, id: &str, start: usize) -> Result<()> {
+    pub async fn play_container(
+        &self,
+        kind: &str,
+        id: &str,
+        start: usize,
+        ids: &[String],
+    ) -> Result<()> {
         let Some((key, _)) = container_info(kind, id) else {
             bail!("cannot play a `{kind}` as a list");
         };
-        self.exec(&format!(
-            "await m.setQueue({{ {key}: {}, startWith: {start}, startPlaying: true }});
-             if (!m.isPlaying) await m.play();",
-            js(id)
-        ))
-        .await
+        self.exec(&play_picked_js(ids, start, Some((key, id)))).await
     }
 
     /// Plays a list of songs (by id), starting at number `start`.
     pub async fn play_songs(&self, ids: &[String], start: usize) -> Result<()> {
-        self.exec(&format!(
-            "await m.setQueue({{ songs: {}, startWith: {start}, startPlaying: true }});
-             if (!m.isPlaying) await m.play();",
-            js(ids)
-        ))
-        .await
+        self.exec(&play_picked_js(ids, start, None)).await
     }
 
     /// Jumps to a song that is already in the queue.
