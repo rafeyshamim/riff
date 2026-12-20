@@ -31,6 +31,7 @@ use crate::{
     client::Remote,
     config,
     lyrics::{self, Lyrics},
+    pet::{Pet, PetEvent, PetView},
     player::{self, PlayerState, Track},
     settings::{Action, Settings},
 };
@@ -232,6 +233,8 @@ pub struct App {
     prefetched_at: Option<Instant>,
     /// Song whose follower (next in the queue) was already loaded ahead.
     lookahead_for: String,
+    /// The pet in the sidebar (`None` without `[pet] name`).
+    pub pet: Option<Pet>,
     /// "Starting …" message while a chosen song loads (see `show_starting`).
     starting: Option<(String, Instant)>,
     starting_title: String,
@@ -258,6 +261,7 @@ impl App {
     ) -> Self {
         let mut sidebar = ListState::default();
         sidebar.select(Some(SIDEBAR_SEARCH));
+        let pet = settings.pet.as_ref().map(|pet| Pet::new(pet, Instant::now()));
         let mut lists = cache::load_lists();
         // The sidebar shows your playlists at once, before Apple answers.
         let playlists = lists.get(PLAYLISTS_KEY).unwrap_or_default();
@@ -297,6 +301,7 @@ impl App {
             prefetched_at: None,
             lookahead_for: String::new(),
             starting: None,
+            pet,
             starting_title: String::new(),
             picker,
             artwork: None,
@@ -326,6 +331,16 @@ impl App {
             .filter(|(_, at)| at.elapsed().as_secs() < 4)
             .or(self.starting.as_ref().filter(|(_, at)| at.elapsed().as_secs() < 20))
             .map(|(text, _)| text.as_str())
+    }
+
+    /// Moves the pet on (mood, random moves) and returns what to draw.
+    pub fn pet_view(&mut self) -> Option<PetView<'_>> {
+        let singing = self.state.playing && self.lyrics.as_ref().is_some_and(|l| l.synced);
+        let playing = self.state.playing;
+        let pet = self.pet.as_mut()?;
+        let now = Instant::now();
+        pet.tick(playing, singing, crate::pet::local_hour(), now);
+        Some(pet.view(now))
     }
 
     /// Shows "Starting <title>…" until the song really plays (Apple needs a
@@ -639,6 +654,9 @@ impl App {
         match event {
             AppEvent::State(Ok(state)) => self.on_state(state),
             AppEvent::State(Err(error)) => {
+                if let Some(pet) = &mut self.pet {
+                    pet.event(PetEvent::Error, Instant::now());
+                }
                 self.got_state = true;
                 self.connection_error = Some(error);
             }
@@ -712,6 +730,9 @@ impl App {
         let song_changed = state.item_id != self.state.item_id;
         self.got_state = true;
         self.connection_error = None;
+        if let Some(pet) = &mut self.pet {
+            pet.observe(&self.state, &state, Instant::now());
+        }
         self.state = state;
         self.state_at = Instant::now();
         // The chosen song plays now (or the song changed, which a play request
@@ -867,6 +888,11 @@ impl App {
 
             // Your library
             Action::Like => self.toggle_like(),
+            Action::Pet => {
+                if let Some(pet) = &mut self.pet {
+                    pet.event(PetEvent::Petted, Instant::now());
+                }
+            }
             Action::AddToPlaylist => self.open_picker(),
 
             // Lyrics
@@ -998,6 +1024,11 @@ impl App {
             return;
         }
         let known = is_current.then_some(self.liked).flatten();
+        if known != Some(true)
+            && let Some(pet) = &mut self.pet
+        {
+            pet.event(PetEvent::Liked, Instant::now());
+        }
         if is_current {
             self.liked = known.map(|liked| !liked); // Show it at once.
         }

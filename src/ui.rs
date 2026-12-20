@@ -169,10 +169,105 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(format!("{symbol} {name}"))
         })
         .collect();
-    let list = List::new(items)
-        .block(panel("Library", app.focus == Focus::Sidebar))
-        .highlight_style(highlight());
-    frame.render_stateful_widget(list, area, &mut app.sidebar);
+    let block = panel("Library", app.focus == Focus::Sidebar);
+    let inner = block.inner(area);
+    // The pet takes the bottom rows, if it is on and there is room.
+    let pet = app.pet_view().map(|view| {
+        (view.frame, view.width, view.bubble.map(str::to_string), view.name.to_string())
+    });
+    let pet_fits = inner.height >= PET_ROWS + 5 && inner.width >= 14;
+    let list_area = match &pet {
+        Some(_) if pet_fits => Rect { height: inner.height - PET_ROWS, ..inner },
+        _ => inner,
+    };
+    frame.render_widget(block, area);
+    let list = List::new(items).highlight_style(highlight());
+    frame.render_stateful_widget(list, list_area, &mut app.sidebar);
+    if let Some((art, width, bubble, name)) = pet
+        && pet_fits
+    {
+        let pet_area = Rect { y: inner.y + inner.height - PET_ROWS, height: PET_ROWS, ..inner };
+        draw_pet(frame, pet_area, list_area, art, width, bubble.as_deref(), &name);
+    }
+}
+
+/// Rows the pet uses at the bottom of the sidebar.
+const PET_ROWS: u16 = crate::pet::species::HEIGHT as u16;
+
+/// Draws the pet in `area` and its speech bubble just above it (over the
+/// bottom of the list, for a few seconds).
+fn draw_pet(
+    frame: &mut Frame,
+    area: Rect,
+    above: Rect,
+    art: &[&str],
+    width: usize,
+    bubble: Option<&str>,
+    name: &str,
+) {
+    let left = (area.width as usize).saturating_sub(width) / 2;
+    let lines: Vec<Line> = art
+        .iter()
+        .map(|line| Line::from(format!("{}{line}", " ".repeat(left))).style(accent()))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+    // The name, small, in the bottom-right corner.
+    let name_width = name.chars().count() as u16;
+    if name_width + 1 < area.width.saturating_sub(width as u16 + left as u16) {
+        let corner = Rect {
+            x: area.x + area.width - name_width,
+            y: area.y + area.height - 1,
+            width: name_width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(name).style(dim()), corner);
+    }
+    let Some(text) = bubble else { return };
+    let text_width = area.width.saturating_sub(2) as usize;
+    let wrapped = wrap(text, text_width, 3);
+    let height = wrapped.len() as u16 + 2;
+    if text_width < 6 || above.height < height {
+        return;
+    }
+    // Full width: covers the list's icons completely (some fonts draw them wide).
+    let bubble_area = Rect { y: above.y + above.height - height, height, ..area };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(dim())
+        .title(Line::from(format!(" {name} ")).style(accent()));
+    let lines: Vec<Line> = wrapped.into_iter().map(Line::from).collect();
+    frame.render_widget(Clear, bubble_area);
+    frame.render_widget(Paragraph::new(lines).block(block), bubble_area);
+}
+
+/// Splits `text` into at most `max_lines` lines of `width` columns (by words;
+/// a too long word is cut). The last line ends with `…` if text was left over.
+fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word: String = word.chars().take(width).collect();
+        let needed =
+            current.chars().count() + usize::from(!current.is_empty()) + word.chars().count();
+        if needed > width && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(&word);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let keep: String = last.chars().take(width.saturating_sub(1)).collect();
+            *last = format!("{keep}…");
+        }
+    }
+    lines
 }
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -443,6 +538,7 @@ const HELP_ROWS: &[(&[Action], &str)] = &[
     (&[Action::AddToPlaylist], "add song to a playlist"),
     (&[Action::LyricsDown, Action::LyricsUp], "scroll lyrics down / up"),
     (&[Action::LyricsEarlier, Action::LyricsLater], "lyrics timing -/+ 0.5 s"),
+    (&[Action::Pet], "pet your pet ([pet] in config)"),
     (&[Action::Help], "this help"),
     (&[Action::Quit], "quit and stop the music"),
     (&[Action::Detach], "quit, keep the music playing"),
@@ -516,6 +612,39 @@ mod tests {
 
     /// Draws the whole screen (with help and popup) into memory: no panics,
     /// custom colors are used.
+    #[test]
+    fn draws_the_pet_at_every_size() {
+        let settings = Settings::parse("[pet]\nname = \"Koki\"").unwrap();
+        let mut app = test_app(settings);
+        for (width, height) in [(160, 45), (80, 24), (60, 14), (30, 8), (10, 3), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let text: String =
+                terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            if height >= 24 {
+                // The cat's ears and its hello bubble.
+                assert!(text.contains("/\\_/\\") || text.contains("/\\_/|"), "{width}x{height}");
+                assert!(text.contains("Koki"), "{width}x{height}");
+            }
+        }
+        // Without a name there is no pet.
+        let mut plain = test_app(Settings::default());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut plain)).unwrap();
+        let text: String =
+            terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(!text.contains("/\\_/\\"));
+    }
+
+    #[test]
+    fn wraps_bubbles() {
+        assert_eq!(wrap("hi! i'm Koki", 20, 3), vec!["hi! i'm Koki"]);
+        assert_eq!(wrap("one two three four", 9, 3), vec!["one two", "three", "four"]);
+        assert_eq!(wrap("a b c d e f", 3, 2), vec!["a b", "c …"]);
+        assert_eq!(wrap("supercalifragilistic", 5, 3), vec!["super"]);
+        assert!(wrap("", 10, 3).is_empty());
+    }
+
     #[test]
     fn draws_every_screen() {
         let settings = Settings::parse("[colors]\naccent = \"cyan\"").unwrap();
