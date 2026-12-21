@@ -5,6 +5,7 @@ edition = "2024"
 description = "Apple Music in your terminal (TUI), using Apple's MusicKit web player"
 repository = "https://github.com/rafeyshamim/riff"
 readme = "README.md"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"

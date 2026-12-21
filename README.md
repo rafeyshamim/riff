@@ -163,6 +163,7 @@ draw your frames (4 lines, up to 12 columns, single-width characters), add
 | `L`            | like / unlike (selected or playing)|
 | `a`            | add song to one of your playlists  |
 | `J` / `K`      | scroll lyrics                      |
+| `P`            | pet your pet (when it is on)       |
 | `[` / `]`      | lyrics timing -/+ 0.5 s            |
 | `q`            | quit and stop music                |
 | `d`            | quit, keep music playing (detach)  |
@@ -247,3 +248,7 @@ processes. riff itself is small: the TUI ~14 MB and the daemon ~10 MB RSS
 - **"the running player is riff X, this is riff Y"** (after an update): `riff stop`, then `riff`.
 - **Debug**: `riff status`, `riff eval "location.href"`, and the daemon log
   `~/.local/state/riff/daemon.log` (new for each start; contains no tokens).
+
+## License
+
+[MIT](LICENSE)
