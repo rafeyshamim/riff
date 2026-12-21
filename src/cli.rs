@@ -165,7 +165,12 @@ async fn like(liked: bool) -> Result<()> {
         bail!("no song from the Apple Music catalog is playing");
     }
     remote.set_liked(&state.catalog_id, liked).await?;
-    println!("{} {} — {}", if liked { "♥ liked" } else { "♡ unliked" }, state.title, state.artist);
+    println!(
+        "{} {} — {}",
+        if liked { "♥ liked" } else { "♡ unliked" },
+        clean(&state.title),
+        clean(&state.artist)
+    );
     Ok(())
 }
 
@@ -219,8 +224,8 @@ fn print_now(state: &PlayerState) {
     let icon = if state.playing { "▶" } else { "⏸" };
     println!(
         "{icon} {} — {}  {} / {}  vol {:.0}%",
-        state.title,
-        state.artist,
+        clean(&state.title),
+        clean(&state.artist),
         format_time(state.position),
         format_time(state.duration),
         state.volume * 100.0
@@ -238,16 +243,24 @@ fn line(track: &Track) -> String {
         text.push_str("  ");
         text.push_str(&format_time(track.duration));
     }
-    text
+    clean(&text)
 }
 
-fn kind_name(kind: &str) -> &str {
+/// Removes characters that could control the terminal. Titles come from the
+/// internet: an escape sequence in one could change colors, the window title
+/// or the clipboard, and the "bidi" characters can make text read backwards.
+fn clean(text: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().filter(|&c| !c.is_control() && !bidi(c)).collect()
+}
+
+fn kind_name(kind: &str) -> &'static str {
     match kind {
         "songs" => "song",
         "albums" => "album",
         "playlists" => "playlist",
         "artists" => "artist",
-        _ => kind,
+        _ => "other",
     }
 }
 
@@ -291,5 +304,13 @@ mod tests {
         assert_eq!(parse_time("abc"), None);
         assert_eq!(parse_time("1:2:3:4"), None);
         assert_eq!(parse_time("NaN"), None);
+    }
+
+    #[test]
+    fn output_cannot_control_the_terminal() {
+        assert_eq!(clean("a\x1b]0;x\x07b\n\u{9b}31m\u{202e}c"), "a]0;xb31mc");
+        assert_eq!(clean("तुम ही हो — 👨‍👩‍👧 Café"), "तुम ही हो — 👨‍👩‍👧 Café");
+        let track = Track { title: "x\x1b[2J".into(), ..Track::default() };
+        assert_eq!(line(&track), "x[2J");
     }
 }
