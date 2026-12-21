@@ -37,6 +37,7 @@ mod daemon;
 mod ipc;
 mod lyrics;
 mod mpris;
+mod pet;
 mod player;
 mod settings;
 mod token;

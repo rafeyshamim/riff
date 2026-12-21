@@ -37,6 +37,11 @@ prefer_latin = true  # Hinglish/Roman lyrics before Devanagari/Urdu
 search_results = 20  # per type: songs, albums, playlists (1-25)
 queue = 500          # songs shown in the Queue list (10-5000)
 
+[pet]
+name = ""            # give it a name to turn the pet on, e.g. "Koki"
+kind = "cat"         # cat | bunny | blob
+talk = true          # speech bubbles now and then
+
 # Keys: a list per action. Single characters ("a", "A", "?") or names:
 # space enter esc tab backspace up down left right home end pageup pagedown
 [keys]
@@ -67,6 +72,7 @@ lyrics_down = ["J"]
 lyrics_up = ["K"]
 lyrics_later = ["]"]
 lyrics_earlier = ["["]
+pet = ["P"]
 "##;
 
 /// Something a key can do. The names match the `[keys]` section.
@@ -99,6 +105,7 @@ pub enum Action {
     LyricsUp,
     LyricsLater,
     LyricsEarlier,
+    Pet,
 }
 
 /// Every action and its name in the `[keys]` section.
@@ -127,6 +134,7 @@ pub const ACTIONS: &[(Action, &str)] = &[
     (Action::LyricsUp, "lyrics_up"),
     (Action::LyricsLater, "lyrics_later"),
     (Action::LyricsEarlier, "lyrics_earlier"),
+    (Action::Pet, "pet"),
     (Action::Help, "help"),
     (Action::Quit, "quit"),
     (Action::Detach, "detach"),
@@ -259,6 +267,17 @@ pub struct Settings {
     pub search_results: u32,
     pub queue_limit: u32,
     pub keys: KeyMap,
+    /// `None`: no pet (no name in `[pet]`).
+    pub pet: Option<PetSettings>,
+}
+
+/// The `[pet]` section, when a name is set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PetSettings {
+    pub name: String,
+    /// A species id from `pet::species::ALL` (checked).
+    pub kind: &'static str,
+    pub talk: bool,
 }
 
 impl Default for Settings {
@@ -280,7 +299,17 @@ struct RawSettings {
     #[serde(default)]
     limits: RawLimits,
     #[serde(default)]
+    pet: RawPet,
+    #[serde(default)]
     keys: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPet {
+    name: Option<String>,
+    kind: Option<String>,
+    talk: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -368,8 +397,29 @@ impl Settings {
                 5000,
             )?,
             keys: KeyMap::build(&raw.keys)?,
+            pet: pet_settings(raw.pet)?,
         })
     }
+}
+
+/// Longest pet name (it is shown in a small corner).
+const MAX_PET_NAME: usize = 16;
+
+/// Checks `[pet]`; no name (or an empty one) means "no pet".
+fn pet_settings(raw: RawPet) -> Result<Option<PetSettings>> {
+    let name = raw.name.unwrap_or_default().trim().to_string();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().count() > MAX_PET_NAME || name.chars().any(char::is_control) {
+        bail!("[pet] name: at most {MAX_PET_NAME} characters, on one line");
+    }
+    let wanted = raw.kind.unwrap_or_else(|| "cat".into()).trim().to_lowercase();
+    let Some(species) = crate::pet::species::by_id(&wanted) else {
+        let known: Vec<&str> = crate::pet::species::ALL.iter().map(|s| s.id).collect();
+        bail!("[pet] kind: unknown pet \"{wanted}\" (choose one of: {})", known.join(", "));
+    };
+    Ok(Some(PetSettings { name, kind: species.id, talk: raw.talk.unwrap_or(true) }))
 }
 
 /// `~/.config/riff/config.toml`.
@@ -403,6 +453,22 @@ pub fn write_default() -> Result<(PathBuf, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pet_is_off_without_a_name() {
+        assert_eq!(Settings::default().pet, None);
+        assert_eq!(Settings::parse("[pet]\nname = \"  \"").unwrap().pet, None);
+        let pet = Settings::parse("[pet]\nname = \"Koki\"").unwrap().pet.unwrap();
+        assert_eq!((pet.name.as_str(), pet.kind, pet.talk), ("Koki", "cat", true));
+        let pet = Settings::parse("[pet]\nname = \"B\"\nkind = \"Bunny\"\ntalk = false")
+            .unwrap()
+            .pet
+            .unwrap();
+        assert_eq!((pet.kind, pet.talk), ("bunny", false));
+        let error = Settings::parse("[pet]\nname = \"K\"\nkind = \"dragon\"").unwrap_err();
+        assert!(error.to_string().contains("cat"), "{error}");
+        assert!(Settings::parse("[pet]\nname = \"a very very long pet name\"").is_err());
+    }
 
     #[test]
     fn empty_file_gives_defaults() {
@@ -452,6 +518,7 @@ mod tests {
             (KeyCode::Char('K'), Action::LyricsUp),
             (KeyCode::Char(']'), Action::LyricsLater),
             (KeyCode::Char('['), Action::LyricsEarlier),
+            (KeyCode::Char('P'), Action::Pet),
         ];
         for (code, action) in expect {
             assert_eq!(keys.action(code), Some(action), "{code:?}");

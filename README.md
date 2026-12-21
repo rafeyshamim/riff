@@ -123,6 +123,28 @@ color, key used twice, typo in a name) are reported before riff starts.
 In the search box, `↑` / `↓` bring back earlier searches (saved in
 `~/.local/share/riff/search_history`), `Ctrl+U` clears it.
 
+### Pet
+
+Give riff a small ASCII pet in the corner of the sidebar. It is off until you
+name it in `~/.config/riff/config.toml`:
+
+```toml
+[pet]
+name = "Koki"   # empty = no pet
+kind = "cat"    # cat | bunny | blob
+talk = true     # speech bubbles now and then
+```
+
+It dances while music plays, sings along to synced lyrics, falls asleep after
+5 minutes of pause, cheers when you like a song, looks surprised when you skip
+quickly, and says something now and then (at most once every 45 seconds).
+Press `P` to pet it. It uses no extra timers or threads.
+
+**Add your own pet:** copy `src/pet/kinds/cat.rs` to `src/pet/kinds/<id>.rs`,
+draw your frames (4 lines, up to 12 columns, single-width characters), add
+`pub mod <id>;` to `src/pet/kinds/mod.rs` and the constant to `ALL` in
+`src/pet/species.rs`. Only `idle` is required; `cargo test` checks the art.
+
 ### Keys (press `?` inside riff)
 
 | key            | action                             |
@@ -165,6 +187,8 @@ src/
 ├── token.rs    saved web token + session refresh schedule (with tests)
 ├── lyrics.rs   LRCLIB lookup + LRC parser (with tests)
 ├── mpris.rs    media keys / bar integration (runs in the daemon)
+├── pet/        the sidebar pet: mod.rs (moods, bubbles), species.rs (registry),
+│               kinds/ (one file of ASCII art per pet), lines.rs (what it says)
 ├── app.rs      app state, what each key does (with tests)
 └── ui.rs       drawing; colors come from settings (with render tests)
 ```
