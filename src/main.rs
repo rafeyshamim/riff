@@ -44,6 +44,7 @@ mod token;
 mod ui;
 
 use std::{
+    io::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -97,11 +98,26 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(250);
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The daemon has its own single-threaded runtime (see daemon.rs).
-    if args.first().map(String::as_str) == Some("daemon") {
-        return daemon::run();
+    match args.first().map(String::as_str) {
+        // The daemon has its own single-threaded runtime (see daemon.rs).
+        Some("daemon") => return daemon::run(),
+        // The TUI must always restore the terminal. `stop` does this later,
+        // when the player has stopped.
+        None | Some("stop") => {}
+        Some(_) => end_quietly_on_broken_pipe(),
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+}
+
+/// Lets a terminal command end silently when nobody reads its output any more
+/// (`riff --help | true`), like other Unix tools. Rust ignores SIGPIPE, which
+/// makes `println!` panic instead.
+///
+/// From here on the first failed print ends the process: print only after the
+/// work is done. Never use this in the daemon or the TUI.
+fn end_quietly_on_broken_pipe() {
+    // SAFETY: plain syscall; the default action runs no code of ours.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 }
 
 async fn run(args: Vec<String>) -> Result<()> {
@@ -109,15 +125,18 @@ async fn run(args: Vec<String>) -> Result<()> {
         None => run_tui().await,
         Some("login") => login().await,
         Some("stop") => {
-            if Remote::is_running().await {
-                println!("Stopping the player…");
+            let result = if Remote::is_running().await {
+                // Not `println!`: stop the player even if nobody reads this.
+                let _ = writeln!(std::io::stdout(), "Stopping the player…");
                 Remote::new(false).shutdown().await?;
-                println!("Player stopped.");
+                "Player stopped."
             } else {
                 // Also cleans up a player left by an older riff or a crash.
                 browser::stop_orphans().await?;
-                println!("The player is not running.");
-            }
+                "The player is not running."
+            };
+            end_quietly_on_broken_pipe();
+            println!("{result}");
             Ok(())
         }
         Some("status") => {

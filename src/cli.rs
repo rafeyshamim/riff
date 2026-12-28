@@ -86,8 +86,10 @@ async fn play_search(term: &str) -> Result<()> {
         .iter()
         .find(|t| t.is_song())
         .with_context(|| format!("no song found for “{term}”"))?;
+    // Print last: a closed output ends riff at the first print (see main.rs).
+    remote.play_song(&song.id).await?;
     println!("▶ {}", line(song));
-    remote.play_song(&song.id).await
+    Ok(())
 }
 
 async fn volume(arg: &str) -> Result<()> {
