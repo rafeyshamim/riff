@@ -1,6 +1,6 @@
 [package]
 name = "riff"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Apple Music in your terminal (TUI), using Apple's MusicKit web player"
 repository = "https://github.com/rafeyshamim/riff"
